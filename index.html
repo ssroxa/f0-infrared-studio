@@ -170,13 +170,19 @@
               <div class="segmented" role="radiogroup" aria-label="Receive mode">
                 <label class="segmented-opt">
                   <input type="radio" name="rxMode" value="parsed" checked />
-                  <span>ir rx <small>(parsed, default)</small></span>
+                  <span>ir rx <small>(parsed)</small></span>
                 </label>
                 <label class="segmented-opt">
                   <input type="radio" name="rxMode" value="raw" />
                   <span>ir rx raw</span>
                 </label>
               </div>
+              <label class="small muted toggle-inline" id="wrapCaptureRawInParsed" title="In ir rx mode, also capture undecodable signals as raw">
+                <input type="checkbox" id="optCaptureRawInParsed" checked /> Also capture raw
+              </label>
+              <label class="small muted toggle-inline" title="Automatically resume listening after sending a signal">
+                <input type="checkbox" id="optResumeAfterTx" checked /> Resume after send
+              </label>
               <button class="btn btn-primary" id="btnStartRx" disabled>Start listening</button>
               <button class="btn btn-danger" id="btnStopRx" disabled>Stop</button>
             </div>
@@ -281,4 +287,3 @@
   <script src="app.js"></script>
 </body>
 </html>
-

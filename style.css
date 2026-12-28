@@ -79,6 +79,9 @@
 :root[data-theme="dark"] .console,
 :root[data-theme="dark"] .ir-preview { background: #16211e; }
 :root[data-theme="dark"] .signal-card { background: #1d2a27; border-color: #2c3d38; }
+:root[data-theme="dark"] .signal-name { color: var(--ink); background: transparent; }
+:root[data-theme="dark"] .signal-name:hover { border-color: var(--line-strong); background: #22312d; }
+:root[data-theme="dark"] .signal-name:focus { border-color: #5ea88f; background: #1b2a27; color: var(--ink); box-shadow: 0 0 0 3px rgba(94,168,143,0.12); }
 :root[data-theme="dark"] .signal-raw-preview,
 :root[data-theme="dark"] .note-box { background: #212e2a; border-color: var(--line); color: var(--ink-muted); }
 :root[data-theme="dark"] .note-box strong { color: var(--ink); }
@@ -734,3 +737,20 @@ body {
   .console { height: 260px; }
   .signal-list { min-height: 240px; }
 }
+
+
+/* Drag and drop */
+.signal-card.dragging { opacity: 0.45; }
+.signal-card.drag-over-top { box-shadow: inset 0 3px 0 var(--accent); }
+.signal-card.drag-over-bottom { box-shadow: inset 0 -3px 0 var(--accent); }
+.drag-handle {
+  width: 28px; height: 28px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; background: transparent;
+  color: #7a8a86; border-radius: 7px; cursor: grab; font: inherit; font-size: 14px; line-height: 1;
+}
+.drag-handle:hover { background: #f5f7f7; color: var(--ink); border-color: #e5ebea; }
+.drag-handle:active { cursor: grabbing; }
+:root[data-theme="dark"] .drag-handle { color: #9db2ab; }
+:root[data-theme="dark"] .drag-handle:hover { background: #263833; color: var(--ink); border-color: var(--line); }
+.signal-list.drag-active .signal-card { transition: box-shadow 0.08s; }

@@ -89,6 +89,9 @@
     btnStopRx: $('btnStopRx'),
     btnClearSignals: $('btnClearSignals'),
     optIgnoreDuplicates: $('optIgnoreDuplicates'),
+    optCaptureRawInParsed: $('optCaptureRawInParsed'),
+    optResumeAfterTx: $('optResumeAfterTx'),
+    wrapCaptureRawInParsed: $('wrapCaptureRawInParsed'),
     signalList: $('signalList'),
     signalsEmpty: $('signalsEmpty'),
     signalCount: $('signalCount'),
@@ -619,6 +622,10 @@
     // If not in RX mode, still allow passive detection? No, only when listening.
     if (state.rxMode === 'parsed') {
       parseParsedLine(trimmed);
+      // In ir rx mode, Flipper may also emit RAW lines for undecodable signals.
+      if (el.optCaptureRawInParsed && el.optCaptureRawInParsed.checked) {
+        parseRawLine(trimmed);
+      }
     } else if (state.rxMode === 'raw') {
       parseRawLine(trimmed);
     }
@@ -771,15 +778,27 @@
   function parseRawLine(line) {
     if (/^(>:|ir rx|ir_rx|\[|Press|Waiting|Reading)/i.test(line)) return;
 
-    // Flipper raw header: "RAW, 123 samples:"
-    const rawHeader = line.match(/^RAW,\s*(\d+)\s+samples\s*:?\s*$/i);
+    // Flipper raw header: "RAW, 123 samples:" (timings may follow on the same line)
+    const rawHeader = line.match(/^RAW,\s*(\d+)\s+samples\s*:?\s*(.*)$/i);
     if (rawHeader) {
       // New raw signal starting: finalize any previous one first.
       if (state.pendingRaw && state.pendingRaw.data.length > 0) {
         finalizeRawCapture();
       }
       ensurePendingRaw();
-      // Don't parse the sample count as timing data.
+      const expected = parseInt(rawHeader[1], 10);
+      if (Number.isFinite(expected) && expected > 0) state.pendingRaw.expected = expected;
+      const rest = (rawHeader[2] || '').trim();
+      if (rest) {
+        const restTokens = rest.match(/[-+]?\d+/g);
+        if (restTokens && restTokens.length > 0) {
+          for (const t of restTokens) {
+            const n = parseInt(t, 10);
+            if (Number.isFinite(n) && state.pendingRaw.data.length < MAX_RAW_TIMINGS) state.pendingRaw.data.push(Math.abs(n));
+          }
+          if (shouldFinalizeRaw()) finalizeRawCapture();
+        }
+      }
       return;
     }
 
@@ -814,8 +833,11 @@
     // Ignore size/count lines
     if (/^size\s*[:=]\s*\d+$/i.test(line)) return;
     // Ignore small accidental numbers from prompts etc. but allow real raw bursts.
+    // Be lenient when we are already inside a raw capture.
     const numericRatio = tokens.join('').length / dataLine.replace(/\s+/g, '').length;
-    if (numericRatio < 0.5 && !dataPrefix) return;
+    const inCapture = !!(state.pendingRaw && state.pendingRaw.data.length > 0);
+    if (numericRatio < 0.5 && !dataPrefix && !inCapture) return;
+    if (numericRatio < 0.2 && !dataPrefix) return;
 
     const values = [];
     for (const t of tokens) {
@@ -840,10 +862,17 @@
       }
     }
 
-    // Finalize when we have reached the max.
-    if (state.pendingRaw.data.length >= MAX_RAW_TIMINGS) {
+    // Finalize when we have reached the expected/max sample count.
+    if (shouldFinalizeRaw()) {
       finalizeRawCapture();
     }
+  }
+
+  function shouldFinalizeRaw() {
+    if (!state.pendingRaw || state.pendingRaw.data.length === 0) return false;
+    if (state.pendingRaw.data.length >= MAX_RAW_TIMINGS) return true;
+    if (Number.isFinite(state.pendingRaw.expected) && state.pendingRaw.expected > 0 && state.pendingRaw.data.length >= state.pendingRaw.expected) return true;
+    return false;
   }
 
   function ensurePendingRaw() {
@@ -852,6 +881,7 @@
         frequency: RAW_FREQ,
         duty_cycle: RAW_DUTY,
         data: [],
+        expected: null,
       };
     }
   }
@@ -921,7 +951,7 @@
       const cmd = escapeHtml(formatBytesSpaced(s.command));
       const details = `${proto} &nbsp; addr: ${addr} &nbsp; cmd: ${cmd}`;
       return `
-        <div class="signal-card" data-id="${s.id}">
+        <div class="signal-card" data-id="${s.id}" draggable="true">
           <div class="signal-top">
             <div class="signal-name-wrap">
               <input class="signal-name" data-action="rename" data-id="${s.id}" value="${safeName}" spellcheck="false" />
@@ -932,8 +962,7 @@
             </div>
             <div class="signal-actions">
               <button class="icon-btn send" data-action="send" data-id="${s.id}" title="Send signal via Flipper (ir tx)" aria-label="Send signal">↗</button>
-              <button class="icon-btn" data-action="up" data-id="${s.id}" title="Move up" aria-label="Move up" ${idx === 0 ? 'disabled' : ''}>▲</button>
-              <button class="icon-btn" data-action="down" data-id="${s.id}" title="Move down" aria-label="Move down" ${idx === state.signals.length - 1 ? 'disabled' : ''}>▼</button>
+              <button class="drag-handle" data-action="drag" data-id="${s.id}" title="Drag to reorder" aria-label="Drag to reorder">⋮⋮</button>
               <button class="icon-btn danger" data-action="delete" data-id="${s.id}" title="Delete" aria-label="Delete">✕</button>
             </div>
           </div>
@@ -943,7 +972,7 @@
     // raw
     const preview = s.data.slice(0, 48).join(' ') + (s.data.length > 48 ? ' …' : '');
     return `
-      <div class="signal-card" data-id="${s.id}">
+      <div class="signal-card" data-id="${s.id}" draggable="true">
         <div class="signal-top">
           <div class="signal-name-wrap">
             <input class="signal-name" data-action="rename" data-id="${s.id}" value="${safeName}" spellcheck="false" />
@@ -954,8 +983,7 @@
           </div>
           <div class="signal-actions">
             <button class="icon-btn send" data-action="send" data-id="${s.id}" title="Send signal via Flipper (ir tx)" aria-label="Send signal">↗</button>
-            <button class="icon-btn" data-action="up" data-id="${s.id}" title="Move up" aria-label="Move up" ${idx === 0 ? 'disabled' : ''}>▲</button>
-            <button class="icon-btn" data-action="down" data-id="${s.id}" title="Move down" aria-label="Move down" ${idx === state.signals.length - 1 ? 'disabled' : ''}>▼</button>
+            <button class="drag-handle" data-action="drag" data-id="${s.id}" title="Drag to reorder" aria-label="Drag to reorder">⋮⋮</button>
             <button class="icon-btn danger" data-action="delete" data-id="${s.id}" title="Delete" aria-label="Delete">✕</button>
           </div>
         </div>
@@ -980,13 +1008,16 @@
     updatePreview();
   }
 
-  function moveSignal(id, dir) {
-    const idx = findSignalIndex(id);
-    if (idx < 0) return;
-    const newIdx = idx + dir;
-    if (newIdx < 0 || newIdx >= state.signals.length) return;
-    const [item] = state.signals.splice(idx, 1);
-    state.signals.splice(newIdx, 0, item);
+  function moveSignalById(sourceId, targetId, placeAfter) {
+    if (sourceId === targetId) return;
+    const from = findSignalIndex(sourceId);
+    const to = findSignalIndex(targetId);
+    if (from < 0 || to < 0) return;
+    const [item] = state.signals.splice(from, 1);
+    let insertAt = state.signals.findIndex(s => s.id === targetId);
+    if (insertAt < 0) insertAt = state.signals.length;
+    if (placeAfter) insertAt += 1;
+    state.signals.splice(insertAt, 0, item);
     renderSignals();
     updatePreview();
   }
@@ -1049,9 +1080,11 @@
     }
 
     state.txBusy = true;
+    let wasListening = false;
     try {
       // IR cannot transmit while rx is active.
       if (state.rxMode) {
+        wasListening = true;
         logSys('Stopping listening before transmitting…');
         await stopRx(true);
       }
@@ -1066,6 +1099,13 @@
       toast('Transmit failed: ' + (err && err.message || err), 'err');
     } finally {
       state.txBusy = false;
+      const resume = !el.optResumeAfterTx || el.optResumeAfterTx.checked;
+      if (wasListening && resume && state.connected && !state.rxMode) {
+        try {
+          logSys('Resuming listening after transmit…');
+          await startRx();
+        } catch (_) { /* startRx logs errors */ }
+      }
     }
   }
 
@@ -1224,6 +1264,8 @@
         if (typeof s.customRepo === 'string') el.customRepoInput.value = s.customRepo;
         if (typeof s.repoRef === 'string') el.repoRef.value = s.repoRef;
         if (typeof s.ignoreDuplicates === 'boolean' && el.optIgnoreDuplicates) el.optIgnoreDuplicates.checked = s.ignoreDuplicates;
+        if (typeof s.captureRawInParsed === 'boolean' && el.optCaptureRawInParsed) el.optCaptureRawInParsed.checked = s.captureRawInParsed;
+        if (typeof s.resumeAfterTx === 'boolean' && el.optResumeAfterTx) el.optResumeAfterTx.checked = s.resumeAfterTx;
         if (typeof s.theme === 'string') state._savedTheme = s.theme;
       }
     } catch (_) {}
@@ -1237,6 +1279,8 @@
         customRepo: el.customRepoInput.value,
         repoRef: el.repoRef.value,
         ignoreDuplicates: el.optIgnoreDuplicates ? el.optIgnoreDuplicates.checked : true,
+        captureRawInParsed: el.optCaptureRawInParsed ? el.optCaptureRawInParsed.checked : true,
+        resumeAfterTx: el.optResumeAfterTx ? el.optResumeAfterTx.checked : true,
         theme: document.documentElement.getAttribute('data-theme') || 'light',
       };
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
@@ -1565,14 +1609,58 @@
     el.signalList.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-action]');
       if (!btn) return;
-      const id = Number(btn.getAttribute('data-id'));
       const action = btn.getAttribute('data-action');
+      const id = Number(btn.getAttribute('data-id'));
       if (!Number.isFinite(id)) return;
       if (action === 'delete') deleteSignal(id);
-      else if (action === 'up') moveSignal(id, -1);
-      else if (action === 'down') moveSignal(id, 1);
       else if (action === 'send') transmitSignal(id);
     });
+
+    // Drag and drop reorder
+    let dragId = null;
+    function clearDragClasses() {
+      el.signalList.classList.remove('drag-active');
+      el.signalList.querySelectorAll('.signal-card').forEach(c => c.classList.remove('dragging','drag-over-top','drag-over-bottom'));
+    }
+    el.signalList.addEventListener('dragstart', (e) => {
+      const card = e.target.closest('.signal-card');
+      if (!card) return;
+      // Don't drag when interacting with inputs/buttons
+      if (e.target.closest('input, button, .icon-btn')) { e.preventDefault(); return; }
+      dragId = Number(card.getAttribute('data-id'));
+      card.classList.add('dragging');
+      el.signalList.classList.add('drag-active');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(dragId));
+      }
+    });
+    el.signalList.addEventListener('dragover', (e) => {
+      const card = e.target.closest('.signal-card');
+      if (!card || dragId == null) return;
+      e.preventDefault();
+      const rect = card.getBoundingClientRect();
+      const after = (e.clientY - rect.top) > rect.height / 2;
+      card.classList.toggle('drag-over-top', !after);
+      card.classList.toggle('drag-over-bottom', after);
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    });
+    el.signalList.addEventListener('dragleave', (e) => {
+      const card = e.target.closest('.signal-card');
+      if (card) card.classList.remove('drag-over-top','drag-over-bottom');
+    });
+    el.signalList.addEventListener('drop', (e) => {
+      const card = e.target.closest('.signal-card');
+      if (!card || dragId == null) { clearDragClasses(); dragId = null; return; }
+      e.preventDefault();
+      const targetId = Number(card.getAttribute('data-id'));
+      const rect = card.getBoundingClientRect();
+      const after = (e.clientY - rect.top) > rect.height / 2;
+      clearDragClasses();
+      if (Number.isFinite(targetId) && targetId !== dragId) moveSignalById(dragId, targetId, after);
+      dragId = null;
+    });
+    el.signalList.addEventListener('dragend', () => { clearDragClasses(); dragId = null; });
 
     el.signalList.addEventListener('input', (e) => {
       const input = e.target.closest('input[data-action="rename"]');
@@ -1580,6 +1668,20 @@
       const id = Number(input.getAttribute('data-id'));
       if (!Number.isFinite(id)) return;
       renameSignal(id, input.value);
+    });
+    el.signalList.addEventListener('keydown', (e) => {
+      const input = e.target.closest('input[data-action="rename"]');
+      if (!input) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        input.blur();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        const id = Number(input.getAttribute('data-id'));
+        const s = state.signals.find(x => x.id === id);
+        if (s) input.value = s.name;
+        input.blur();
+      }
     });
 
     el.irFileName.addEventListener('input', () => { /* name used on download */ });
@@ -1595,6 +1697,15 @@
     });
 
     el.optIgnoreDuplicates.addEventListener('change', saveSettings);
+    if (el.optCaptureRawInParsed) el.optCaptureRawInParsed.addEventListener('change', saveSettings);
+    if (el.optResumeAfterTx) el.optResumeAfterTx.addEventListener('change', saveSettings);
+
+    function syncCaptureToggles() {
+      const mode = getSelectedRxMode();
+      if (el.wrapCaptureRawInParsed) el.wrapCaptureRawInParsed.style.display = (mode === 'parsed') ? '' : 'none';
+    }
+    document.querySelectorAll('input[name="rxMode"]').forEach(r => r.addEventListener('change', syncCaptureToggles));
+    syncCaptureToggles();
 
     // Protocol options
     el.optFetchProtocols.addEventListener('change', () => {
