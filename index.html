@@ -23,6 +23,10 @@
         </div>
       </div>
       <div class="topbar-right">
+        <button class="btn btn-ghost theme-toggle" id="btnTheme" type="button" aria-label="Toggle theme" title="Toggle light/dark theme">
+          <span class="theme-toggle-icon" id="themeIcon" aria-hidden="true">☾</span>
+          <span id="themeLabel">Dark</span>
+        </button>
         <div class="pill" id="supportPill" title="Web Serial availability">
           <span class="dot dot-idle" id="supportDot"></span>
           <span id="supportText">Checking browser…</span>
@@ -44,11 +48,11 @@
             </button>
             <button class="btn" id="btnDisconnect" disabled>Disconnect</button>
             <div class="spacer"></div>
-            <label class="inline-label" title="Serial baud rate (Flipper CLI uses USB CDC; value is ignored by most OSes but required by the API)">
+            <label class="inline-label" title="Serial baud rate; Flipper docs specify 230400">
               Baud
               <select id="baudSelect" class="input input-sm">
-                <option value="115200" selected>115200</option>
-                <option value="230400">230400</option>
+                <option value="115200">115200</option>
+                <option value="230400" selected>230400 (default)</option>
                 <option value="460800">460800</option>
                 <option value="921600">921600</option>
               </select>
@@ -97,7 +101,7 @@
             <span class="toggle-ui" aria-hidden="true"></span>
             <span class="toggle-label">
               <strong>Fetch firmware protocols</strong>
-              <span class="toggle-hint">Off by default. When enabled, reads the firmware's IR encoder/decoder definitions from its public repository and caches them locally.</span>
+              <span class="toggle-hint">Off by default so the page never calls GitHub on load. When switched on before connecting, it waits until the firmware is determined and then fetches protocols; when switched on while connected, it fetches immediately. Results are cached locally.</span>
             </span>
           </label>
 
@@ -134,6 +138,7 @@
                 Import cache file
                 <input type="file" id="importCacheInput" accept=".json,application/json" hidden />
               </label>
+              <button class="btn btn-ghost btn-danger-ghost" id="btnWipeCache">Wipe cache</button>
               <div class="spacer"></div>
               <span class="small muted" id="cacheMeta">No cache</span>
             </div>
@@ -183,6 +188,9 @@
               <div class="subhead">
                 <h3>Captured signals <span class="count-bubble" id="signalCount">0</span></h3>
                 <div class="row">
+                  <label class="small muted toggle-inline" title="When on, an identical signal will not be added twice">
+                    <input type="checkbox" id="optIgnoreDuplicates" checked /> Ignore duplicates
+                  </label>
                   <button class="btn btn-ghost btn-sm" id="btnClearSignals">Clear</button>
                 </div>
               </div>
@@ -245,8 +253,9 @@
                 <strong>Format notes</strong>
                 <ul class="hint-list" style="margin-top:6px;">
                   <li>Parsed signals are shown by Flipper in <strong>big-endian</strong> over COM (e.g. <span class="mono">A:0x0F04 C:0xBB44</span>) but are stored in the <span class="mono">.ir</span> file as <strong>little-endian</strong>, zero-padded to 32 bits (<span class="mono">04 0F 00 00</span>).</li>
-                  <li>A trailing <span class="mono">R</span> on a parsed COM signal means a repeat (button held). Identical repeats following the same signal are ignored; otherwise the <span class="mono">R</span> is stripped.</li>
+                  <li>Any parsed COM signal ending with <span class="mono">R</span> (a repeat, e.g. button held) is ignored.</li>
                   <li>Raw captures use <span class="mono">frequency: 38000</span> and <span class="mono">duty_cycle: 0.330000</span>.</li>
+                  <li>Use the <span class="mono">↗</span> button on a captured signal to transmit it via <span class="mono">ir tx</span>.</li>
                 </ul>
               </div>
             </div>
@@ -272,3 +281,4 @@
   <script src="app.js"></script>
 </body>
 </html>
+

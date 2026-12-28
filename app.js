@@ -47,8 +47,11 @@
     signals: [], // {id, type, name, ...}
     nextId: 1,
     firmware: { raw: '', name: '', origin: '', version: '' },
+    firmwareReady: false,
     protocolCache: null, // {repo, ref, fetchedAt, protocols: [...]}
     consoleLines: 0,
+    txBusy: false,
+    protocolFetchInFlight: false,
   };
 
   // --------------------------- DOM ---------------------------
@@ -57,6 +60,9 @@
     supportPill: $('supportPill'),
     supportDot: $('supportDot'),
     supportText: $('supportText'),
+    btnTheme: $('btnTheme'),
+    themeIcon: $('themeIcon'),
+    themeLabel: $('themeLabel'),
     btnConnect: $('btnConnect'),
     btnDisconnect: $('btnDisconnect'),
     baudSelect: $('baudSelect'),
@@ -74,6 +80,7 @@
     btnLoadCache: $('btnLoadCache'),
     btnExportCache: $('btnExportCache'),
     importCacheInput: $('importCacheInput'),
+    btnWipeCache: $('btnWipeCache'),
     cacheMeta: $('cacheMeta'),
     protoCount: $('protoCount'),
     protoSource: $('protoSource'),
@@ -81,6 +88,7 @@
     btnStartRx: $('btnStartRx'),
     btnStopRx: $('btnStopRx'),
     btnClearSignals: $('btnClearSignals'),
+    optIgnoreDuplicates: $('optIgnoreDuplicates'),
     signalList: $('signalList'),
     signalsEmpty: $('signalsEmpty'),
     signalCount: $('signalCount'),
@@ -223,6 +231,40 @@
     return null;
   }
 
+  // --------------------------- Theme ---------------------------
+  function systemPrefersDark() {
+    try { return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches; }
+    catch (_) { return false; }
+  }
+
+  function applyTheme(theme, manual) {
+    const t = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', t);
+    el.themeIcon.textContent = t === 'dark' ? '☀' : '☾';
+    el.themeLabel.textContent = t === 'dark' ? 'Light' : 'Dark';
+    el.btnTheme.setAttribute('aria-label', t === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
+    if (manual) state._savedTheme = t;
+  }
+
+  function initTheme() {
+    const saved = state._savedTheme;
+    if (saved === 'dark' || saved === 'light') {
+      applyTheme(saved, false);
+    } else {
+      applyTheme(systemPrefersDark() ? 'dark' : 'light', false);
+    }
+    try {
+      if (window.matchMedia) {
+        const mq = window.matchMedia('(prefers-color-scheme: dark)');
+        const listener = (e) => {
+          if (!state._savedTheme) applyTheme(e.matches ? 'dark' : 'light', false);
+        };
+        if (mq.addEventListener) mq.addEventListener('change', listener);
+        else if (mq.addListener) mq.addListener(listener);
+      }
+    } catch (_) {}
+  }
+
   // --------------------------- Web Serial support ---------------------------
   function checkSupport() {
     const ok = 'serial' in navigator;
@@ -251,13 +293,15 @@
 
     try {
       const port = await navigator.serial.requestPort();
-      const baudRate = parseInt(el.baudSelect.value, 10) || 115200;
+      const baudRate = parseInt(el.baudSelect.value, 10) || 230400;
       logSys(`Opening port at ${baudRate} baud…`);
       await port.open({ baudRate });
 
       state.port = port;
       state.connected = true;
       state.connecting = false;
+      state.firmwareReady = false;
+      state.protocolFetchTriggered = false;
 
       const info = port.getInfo ? port.getInfo() : {};
       const usbId = (info.usbVendorId || info.usbProductId)
@@ -338,6 +382,8 @@
   async function cleanupConnection(userInitiated) {
     const port = state.port;
     state.connected = false;
+    state.firmwareReady = false;
+    state.protocolFetchTriggered = false;
     state.rxMode = null;
     el.btnConnect.disabled = false;
     el.btnDisconnect.disabled = true;
@@ -471,6 +517,21 @@
     } else {
       renderFirmware();
     }
+
+    // Firmware is now determined: if the protocol option was enabled beforehand, fetch now.
+    state.firmwareReady = true;
+    state.protocolFetchTriggered = false;
+    if (el.optFetchProtocols.checked) {
+      triggerProtocolFetch('firmware detected');
+    }
+  }
+
+  function triggerProtocolFetch(reason) {
+    if (state.protocolFetchInFlight || state.protocolFetchTriggered) return;
+    if (!el.optFetchProtocols.checked) return;
+    state.protocolFetchTriggered = true;
+    logSys(`Protocol option enabled (${reason}); fetching firmware protocols…`);
+    fetchProtocols();
   }
 
   function renderFirmware() {
@@ -585,24 +646,17 @@
     const cmd = extractValueToken(line, ['Command', 'Cmd', 'C']);
     if (!addr || !cmd) return;
 
-    // Detect repeat marker R at the end (COM only). Can appear as " R", ", R", or token R.
+    // Detect repeat marker R at the end (COM only). Any signal ending in R is ignored.
     const isRepeat = /\bR\b\s*$/i.test(line) || /\sR\s*$/i.test(line);
+    if (isRepeat) {
+      logSys('Ignored repeat signal (ends with R).');
+      return;
+    }
 
     // Normalize values (strip trailing R from token if stuck)
     const addrVal = normalizeValueToken(addr.value.replace(/\bR\b$/i, '').trim());
     const cmdVal = normalizeValueToken(cmd.value.replace(/\bR\b$/i, '').trim());
     if (!addrVal || !cmdVal) return;
-
-    const signature = `${protocol || ''}|${addrVal.bytes.join(',')}|${cmdVal.bytes.join(',')}`;
-
-    if (isRepeat) {
-      // If previous signal is identical but missing R, ignore this signal. Otherwise chop off R.
-      if (state.lastParsedSignature === signature && !state.lastSignalWasRepeat) {
-        logSys('Ignored repeat (same as previous signal).');
-        return;
-      }
-      // Chop off R (we already did) and keep it as a signal.
-    }
 
     const signal = {
       id: state.nextId++,
@@ -613,12 +667,10 @@
       command: cmdVal.bytes, // 4 bytes little-endian
       addressDisplay: addrVal.display,
       commandDisplay: cmdVal.display,
-      repeat: isRepeat,
+      repeat: false,
       rawLine: line,
     };
 
-    state.lastParsedSignature = signature;
-    state.lastSignalWasRepeat = isRepeat;
     addSignal(signal);
   }
 
@@ -719,6 +771,18 @@
   function parseRawLine(line) {
     if (/^(>:|ir rx|ir_rx|\[|Press|Waiting|Reading)/i.test(line)) return;
 
+    // Flipper raw header: "RAW, 123 samples:"
+    const rawHeader = line.match(/^RAW,\s*(\d+)\s+samples\s*:?\s*$/i);
+    if (rawHeader) {
+      // New raw signal starting: finalize any previous one first.
+      if (state.pendingRaw && state.pendingRaw.data.length > 0) {
+        finalizeRawCapture();
+      }
+      ensurePendingRaw();
+      // Don't parse the sample count as timing data.
+      return;
+    }
+
     // Some builds print "Frequency: 38000" / "Duty cycle: 0.33" / "Timings:"
     const freqMatch = line.match(/frequency\s*[:=]\s*(\d+)/i);
     if (freqMatch) {
@@ -733,23 +797,23 @@
       return;
     }
 
-    // "RAW:" or "Data:" prefix
+    // "Data:" / "Timings:" prefix (some builds)
     let dataLine = line;
-    const dataPrefix = line.match(/^(?:RAW|Data|Timings?)\s*[:=]\s*(.*)$/i);
+    const dataPrefix = line.match(/^(?:Data|Timings?)\s*[:=]\s*(.*)$/i);
     if (dataPrefix) {
       dataLine = dataPrefix[1].trim();
     }
 
-    // Extract integer timing values (positive/negative microseconds)
-    // Accept lines that are mostly numbers/spaces/+/-.
+    // Extract integer timing values (microseconds)
     if (!/[-+]?\d/.test(dataLine)) return;
     const tokens = dataLine.match(/[-+]?\d+/g);
     if (!tokens || tokens.length === 0) return;
 
-    // Heuristic: ignore lines that look like parsed metadata
+    // Ignore lines that look like parsed metadata
     if (/protocol|address|command|version|filetype/i.test(line) && !dataPrefix) return;
+    // Ignore size/count lines
+    if (/^size\s*[:=]\s*\d+$/i.test(line)) return;
     // Ignore small accidental numbers from prompts etc. but allow real raw bursts.
-    // Raw captures usually have many timings.
     const numericRatio = tokens.join('').length / dataLine.replace(/\s+/g, '').length;
     if (numericRatio < 0.5 && !dataPrefix) return;
 
@@ -763,12 +827,8 @@
     }
     if (values.length === 0) return;
 
-    // If this looks like a size/count line ("Size: 123") don't treat as data
-    if (/^size\s*[:=]\s*\d+$/i.test(line)) return;
-
     ensurePendingRaw();
-    // If we already have data and get a new burst that looks like a full capture, finalize previous
-    // Heuristic: a new "RAW:" prefix after existing data starts a new capture.
+    // If we already have data and get a new explicit data-prefixed burst, finalize previous.
     if (state.pendingRaw.data.length > 0 && dataPrefix) {
       finalizeRawCapture();
       ensurePendingRaw();
@@ -780,7 +840,7 @@
       }
     }
 
-    // If line ended and buffer got a big chunk, we may finalize on blank line; also finalize if we hit max
+    // Finalize when we have reached the max.
     if (state.pendingRaw.data.length >= MAX_RAW_TIMINGS) {
       finalizeRawCapture();
     }
@@ -801,6 +861,7 @@
       state.pendingRaw = null;
       return;
     }
+    // If this capture is suspiciously tiny, it may be noise; still keep it but name accordingly.
     const signal = {
       id: state.nextId++,
       type: 'raw',
@@ -814,12 +875,28 @@
   }
 
   // --------------------------- Signals UI ---------------------------
+  function signalSignature(s) {
+    if (s.type === 'parsed') {
+      return `parsed|${s.protocol || ''}|${(s.address || []).join(',')}|${(s.command || []).join(',')}`;
+    }
+    return `raw|${s.frequency}|${s.duty_cycle}|${(s.data || []).join(',')}`;
+  }
+
+  function isDuplicateSignal(signal) {
+    if (!el.optIgnoreDuplicates || !el.optIgnoreDuplicates.checked) return false;
+    const sig = signalSignature(signal);
+    return state.signals.some(existing => signalSignature(existing) === sig);
+  }
+
   function addSignal(signal) {
-    // For raw captures, if the previous pending was finalized we just add.
+    if (isDuplicateSignal(signal)) {
+      logSys(`Ignored duplicate ${signal.type} signal.`);
+      return;
+    }
     state.signals.push(signal);
     renderSignals();
     updatePreview();
-    logOk(`Captured ${signal.type} signal: ${signal.name}${signal.type === 'parsed' ? ` (${signal.protocol} A:${signal.addressDisplay} C:${signal.commandDisplay}${signal.repeat ? ' R' : ''})` : ` (${signal.data.length} samples)`}`);
+    logOk(`Captured ${signal.type} signal: ${signal.name}${signal.type === 'parsed' ? ` (${signal.protocol} A:${signal.addressDisplay} C:${signal.commandDisplay})` : ` (${signal.data.length} samples)`}`);
   }
 
   function renderSignals() {
@@ -842,7 +919,7 @@
       const proto = escapeHtml(s.protocol || 'Unknown');
       const addr = escapeHtml(formatBytesSpaced(s.address));
       const cmd = escapeHtml(formatBytesSpaced(s.command));
-      const details = `${proto} &nbsp; addr: ${addr} &nbsp; cmd: ${cmd}${s.repeat ? ' &nbsp; <span class="tag tag-raw" style="text-transform:none;">repeat</span>' : ''}`;
+      const details = `${proto} &nbsp; addr: ${addr} &nbsp; cmd: ${cmd}`;
       return `
         <div class="signal-card" data-id="${s.id}">
           <div class="signal-top">
@@ -854,6 +931,7 @@
               </div>
             </div>
             <div class="signal-actions">
+              <button class="icon-btn send" data-action="send" data-id="${s.id}" title="Send signal via Flipper (ir tx)" aria-label="Send signal">↗</button>
               <button class="icon-btn" data-action="up" data-id="${s.id}" title="Move up" aria-label="Move up" ${idx === 0 ? 'disabled' : ''}>▲</button>
               <button class="icon-btn" data-action="down" data-id="${s.id}" title="Move down" aria-label="Move down" ${idx === state.signals.length - 1 ? 'disabled' : ''}>▼</button>
               <button class="icon-btn danger" data-action="delete" data-id="${s.id}" title="Delete" aria-label="Delete">✕</button>
@@ -875,6 +953,7 @@
             </div>
           </div>
           <div class="signal-actions">
+            <button class="icon-btn send" data-action="send" data-id="${s.id}" title="Send signal via Flipper (ir tx)" aria-label="Send signal">↗</button>
             <button class="icon-btn" data-action="up" data-id="${s.id}" title="Move up" aria-label="Move up" ${idx === 0 ? 'disabled' : ''}>▲</button>
             <button class="icon-btn" data-action="down" data-id="${s.id}" title="Move down" aria-label="Move down" ${idx === state.signals.length - 1 ? 'disabled' : ''}>▼</button>
             <button class="icon-btn danger" data-action="delete" data-id="${s.id}" title="Delete" aria-label="Delete">✕</button>
@@ -921,10 +1000,73 @@
 
   function clearSignals() {
     state.signals = [];
-    state.lastParsedSignature = null;
-    state.lastSignalWasRepeat = false;
     renderSignals();
     updatePreview();
+  }
+
+  // --------------------------- Transmit (ir tx) ---------------------------
+  function leBytesToHexValue(bytes) {
+    let v = 0;
+    for (let i = 0; i < (bytes || []).length; i++) {
+      v = (v + ((bytes[i] & 0xFF) * Math.pow(256, i))) >>> 0;
+    }
+    return v.toString(16).toUpperCase().padStart(4, '0');
+  }
+
+  function buildTxCommand(signal) {
+    if (signal.type === 'parsed') {
+      const proto = String(signal.protocol || '').trim();
+      if (!proto || /\s/.test(proto)) throw new Error('Invalid protocol name for ir tx.');
+      const addr = leBytesToHexValue(signal.address);
+      const cmd = leBytesToHexValue(signal.command);
+      return `ir tx ${proto} ${addr} ${cmd}`;
+    }
+    // Raw: ir tx RAW F:<frequency> DC:<duty_cycle_percent> <sample0> <sample1>...
+    const freq = Math.round(Number(signal.frequency) || RAW_FREQ);
+    const dutyPercent = Math.round((Number(signal.duty_cycle) || RAW_DUTY) * 100);
+    const samples = (signal.data || []).slice(0, 512); // firmware MAX_TIMINGS_AMOUNT for tx
+    if (samples.length === 0) throw new Error('Raw signal has no timing samples.');
+    return `ir tx RAW F:${freq} DC:${dutyPercent} ${samples.join(' ')}`;
+  }
+
+  async function transmitSignal(id) {
+    const signal = state.signals.find(s => s.id === id);
+    if (!signal) return;
+    if (!state.connected) {
+      toast('Connect to Flipper first.', 'err');
+      return;
+    }
+    if (state.txBusy) {
+      toast('Already sending a signal.', 'err');
+      return;
+    }
+    let cmd;
+    try {
+      cmd = buildTxCommand(signal);
+    } catch (err) {
+      toast(err.message, 'err');
+      return;
+    }
+
+    state.txBusy = true;
+    try {
+      // IR cannot transmit while rx is active.
+      if (state.rxMode) {
+        logSys('Stopping listening before transmitting…');
+        await stopRx(true);
+      }
+      if (signal.type === 'raw' && signal.data.length > 512) {
+        logSys(`Raw signal has ${signal.data.length} samples; firmware accepts max 512 for ir tx. Sending first 512.`);
+      }
+      await writeLine(cmd);
+      logOk(`Sent "${signal.name}" via ir tx.`);
+      toast(`Sent "${signal.name}"`, 'ok');
+    } catch (err) {
+      logErr('Transmit failed: ' + (err && err.message || err));
+      toast('Transmit failed: ' + (err && err.message || err), 'err');
+    } finally {
+      state.txBusy = false;
+    }
   }
 
   // --------------------------- RX control ---------------------------
@@ -1081,6 +1223,8 @@
         if (typeof s.repoSelect === 'string') el.repoSelect.value = s.repoSelect;
         if (typeof s.customRepo === 'string') el.customRepoInput.value = s.customRepo;
         if (typeof s.repoRef === 'string') el.repoRef.value = s.repoRef;
+        if (typeof s.ignoreDuplicates === 'boolean' && el.optIgnoreDuplicates) el.optIgnoreDuplicates.checked = s.ignoreDuplicates;
+        if (typeof s.theme === 'string') state._savedTheme = s.theme;
       }
     } catch (_) {}
   }
@@ -1092,6 +1236,8 @@
         repoSelect: el.repoSelect.value,
         customRepo: el.customRepoInput.value,
         repoRef: el.repoRef.value,
+        ignoreDuplicates: el.optIgnoreDuplicates ? el.optIgnoreDuplicates.checked : true,
+        theme: document.documentElement.getAttribute('data-theme') || 'light',
       };
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
     } catch (_) {}
@@ -1146,6 +1292,7 @@
   }
 
   async function fetchProtocols() {
+    if (state.protocolFetchInFlight) return;
     const sel = getRepoSelection();
     if (!sel) {
       toast('Select a firmware repo (or connect so it can be auto-detected).', 'err');
@@ -1154,9 +1301,10 @@
     const { repo, ref } = sel;
     const apiUrl = `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(ref)}:lib/infrared/encoder_decoder?recursive=1`;
     logSys(`Fetching protocol index: ${repo}@${ref} …`);
+    state.protocolFetchInFlight = true;
     el.btnFetchProtocols.disabled = true;
     el.btnFetchProtocols.textContent = 'Fetching…';
-    setCacheMeta({ ...(state.protocolCache || {}), repo, ref, protocols: state.protocolCache?.protocols || [], fetchedAt: state.protocolCache?.fetchedAt });
+    el.cacheMeta.textContent = `Fetching ${repo}@${ref}…`;
 
     try {
       const index = await fetchJson(apiUrl);
@@ -1196,8 +1344,21 @@
       // Fetch sequentially to be gentle on rate limits
       for (const item of picked) {
         try {
-          const rawUrl = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(ref)}/lib/infrared/encoder_decoder/${item.path.split('/').map(encodeURIComponent).join('/')}`;
-          const text = await fetchText(rawUrl);
+          let text;
+          if (item.url) {
+            // GitHub Git Blobs API returns base64-encoded content with embedded newlines.
+            const blob = await fetchJson(item.url);
+            if (!blob || typeof blob.content !== 'string') {
+              throw new Error('Missing base64 content in blob response.');
+            }
+            const b64 = blob.content.replace(/\n/g, '');
+            const binary = atob(b64);
+            const bytes = Uint8Array.from(binary, ch => ch.charCodeAt(0));
+            text = new TextDecoder().decode(bytes);
+          } else {
+            const rawUrl = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(ref)}/lib/infrared/encoder_decoder/${item.path.split('/').map(encodeURIComponent).join('/')}`;
+            text = await fetchText(rawUrl);
+          }
           const parsed = parseProtocolsFromC(text, item.path);
           for (const p of parsed) protocols.push(p);
         } catch (err) {
@@ -1241,12 +1402,26 @@
         renderProtocols(cached);
         toast('Fetch failed; loaded cached protocols instead.', 'warn');
       } else {
+        setCacheMeta(state.protocolCache);
         toast('Protocol fetch failed. If you are offline or rate-limited, import a cached JSON file.', 'err');
       }
     } finally {
+      state.protocolFetchInFlight = false;
       el.btnFetchProtocols.disabled = false;
       el.btnFetchProtocols.textContent = 'Fetch protocols';
     }
+  }
+
+  function wipeCache() {
+    if (!window.confirm('Wipe cached protocols from this browser?')) return;
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch (_) {}
+    state.protocolCache = null;
+    state.protocolFetchTriggered = false;
+    renderProtocols(null);
+    logSys('Cached protocols wiped.');
+    toast('Protocol cache wiped', 'ok');
   }
 
   function scoreProtoFileName(path) {
@@ -1396,6 +1571,7 @@
       if (action === 'delete') deleteSignal(id);
       else if (action === 'up') moveSignal(id, -1);
       else if (action === 'down') moveSignal(id, 1);
+      else if (action === 'send') transmitSignal(id);
     });
 
     el.signalList.addEventListener('input', (e) => {
@@ -1411,12 +1587,28 @@
     el.btnDownloadIr.addEventListener('click', downloadIr);
     el.btnCopyIr.addEventListener('click', copyIr);
 
+    // Theme toggle
+    el.btnTheme.addEventListener('click', () => {
+      const current = document.documentElement.getAttribute('data-theme') || 'light';
+      applyTheme(current === 'dark' ? 'light' : 'dark', true);
+      saveSettings();
+    });
+
+    el.optIgnoreDuplicates.addEventListener('change', saveSettings);
+
     // Protocol options
     el.optFetchProtocols.addEventListener('change', () => {
       saveSettings();
       if (el.optFetchProtocols.checked) {
-        // no auto-fetch; just reveal settings
-        logSys('Protocol fetching enabled. Choose a repo and click "Fetch protocols".');
+        if (state.firmwareReady && state.connected) {
+          // Manually switched on while the Flipper is already connected: fetch immediately.
+          triggerProtocolFetch('switch turned on');
+        } else {
+          logSys('Protocol fetching enabled. Waiting until Flipper firmware is determined…');
+        }
+      } else {
+        state.protocolFetchTriggered = false;
+        logSys('Protocol fetching disabled.');
       }
     });
     el.repoSelect.addEventListener('change', () => {
@@ -1446,6 +1638,7 @@
       toast('Loaded cached protocols', 'ok');
     });
     el.btnExportCache.addEventListener('click', exportCache);
+    el.btnWipeCache.addEventListener('click', wipeCache);
     el.importCacheInput.addEventListener('change', async (e) => {
       const file = e.target.files && e.target.files[0];
       if (file) await importCacheFile(file);
@@ -1476,6 +1669,7 @@
 
   function init() {
     loadSettings();
+    initTheme();
     checkSupport();
     bindEvents();
 
@@ -1499,3 +1693,5 @@
   }
 
 })();
+
+
