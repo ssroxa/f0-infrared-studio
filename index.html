@@ -1,0 +1,274 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Flipper IR Studio</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M4 7.5C4 5.567 5.567 4 7.5 4h9C18.433 4 20 5.567 20 7.5v9c0 1.933-1.567 3.5-3.5 3.5h-9A3.5 3.5 0 0 1 4 16.5v-9Z" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M8 9h2.5M8 12h2.5M8 15h2.5M13 10.5c.8-1 2.2-1 3 0 .8 1 .8 2.6 0 3.6-.8 1-2.2 1-3 0" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            <circle cx="14.5" cy="12.3" r="0.8" fill="currentColor"/>
+          </svg>
+        </div>
+        <div>
+          <h1>Flipper IR Studio</h1>
+          <p class="tagline">Infrared capture &amp; <span class="muted">.ir</span> builder for Flipper Zero</p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <div class="pill" id="supportPill" title="Web Serial availability">
+          <span class="dot dot-idle" id="supportDot"></span>
+          <span id="supportText">Checking browser…</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="grid">
+      <section class="panel">
+        <div class="panel-header">
+          <h2><span class="step">1</span> Connection</h2>
+          <p class="panel-sub">Connect to Flipper Zero over USB serial (COM).</p>
+        </div>
+        <div class="panel-body">
+          <div class="row">
+            <button class="btn btn-primary" id="btnConnect">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><path d="M13 5l7 7-7 7M4 12h16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              Connect
+            </button>
+            <button class="btn" id="btnDisconnect" disabled>Disconnect</button>
+            <div class="spacer"></div>
+            <label class="inline-label" title="Serial baud rate (Flipper CLI uses USB CDC; value is ignored by most OSes but required by the API)">
+              Baud
+              <select id="baudSelect" class="input input-sm">
+                <option value="115200" selected>115200</option>
+                <option value="230400">230400</option>
+                <option value="460800">460800</option>
+                <option value="921600">921600</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="status-card" id="connectionCard">
+            <div class="status-row">
+              <span class="status-label">Status</span>
+              <span class="status-value" id="connStatus"><span class="badge badge-idle">Disconnected</span></span>
+            </div>
+            <div class="status-row">
+              <span class="status-label">Port</span>
+              <span class="status-value mono" id="portInfo">—</span>
+            </div>
+            <div class="status-row">
+              <span class="status-label">Firmware</span>
+              <span class="status-value" id="firmwareInfo">—</span>
+            </div>
+            <div class="status-row">
+              <span class="status-label">Detected origin</span>
+              <span class="status-value mono" id="firmwareOrigin">—</span>
+            </div>
+          </div>
+
+          <details class="details">
+            <summary>Connection troubleshooting</summary>
+            <ul class="hint-list">
+              <li><strong>Port not found:</strong> Flipper is most likely not connected. Plug it in via USB and unlock it.</li>
+              <li><strong>Access denied / port busy:</strong> another program is using the COM port (e.g. qFlipper, PuTTY, Flipper Lab, another browser tab). Close it and try again.</li>
+              <li>This app uses the <strong>Web Serial API</strong>, which works in Chromium-based browsers (Chrome, Edge) on desktop.</li>
+              <li>The firmware name is read automatically from the Flipper on connect (e.g. <span class="mono">mntm</span> for Momentum).</li>
+            </ul>
+          </details>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2><span class="step">2</span> Protocol library</h2>
+          <p class="panel-sub">Know which parsed protocols your firmware supports.</p>
+        </div>
+        <div class="panel-body">
+          <label class="toggle-row">
+            <input type="checkbox" id="optFetchProtocols" />
+            <span class="toggle-ui" aria-hidden="true"></span>
+            <span class="toggle-label">
+              <strong>Fetch firmware protocols</strong>
+              <span class="toggle-hint">Off by default. When enabled, reads the firmware's IR encoder/decoder definitions from its public repository and caches them locally.</span>
+            </span>
+          </label>
+
+          <div class="proto-config" id="protoConfig">
+            <div class="field-grid">
+              <label class="field">
+                <span class="field-label">Firmware source (repo)</span>
+                <div class="row">
+                  <select id="repoSelect" class="input">
+                    <option value="auto">Auto-detect from connected firmware</option>
+                    <option value="flipperdevices/flipperzero-firmware">Official (flipperdevices/flipperzero-firmware)</option>
+                    <option value="Next-Flip/Momentum-Firmware">Momentum (Next-Flip/Momentum-Firmware)</option>
+                    <option value="DarkFlippers/unleashed-firmware">Unleashed (DarkFlippers/unleashed-firmware)</option>
+                    <option value="Flipper-XFW/Xtreme-Firmware">Xtreme (Flipper-XFW/Xtreme-Firmware)</option>
+                    <option value="custom">Custom…</option>
+                  </select>
+                </div>
+              </label>
+              <label class="field" id="customRepoField" style="display:none;">
+                <span class="field-label">Custom GitHub repo (owner/name)</span>
+                <input id="customRepoInput" class="input mono" placeholder="owner/repo" />
+              </label>
+              <label class="field">
+                <span class="field-label">Branch / ref</span>
+                <input id="repoRef" class="input mono" value="dev" placeholder="dev" />
+              </label>
+            </div>
+
+            <div class="row" style="margin-top:10px;">
+              <button class="btn" id="btnFetchProtocols">Fetch protocols</button>
+              <button class="btn btn-ghost" id="btnLoadCache">Load cached</button>
+              <button class="btn btn-ghost" id="btnExportCache">Export cache file</button>
+              <label class="btn btn-ghost file-btn">
+                Import cache file
+                <input type="file" id="importCacheInput" accept=".json,application/json" hidden />
+              </label>
+              <div class="spacer"></div>
+              <span class="small muted" id="cacheMeta">No cache</span>
+            </div>
+
+            <div class="proto-summary" id="protoSummary">
+              <div class="proto-summary-bar">
+                <span><strong id="protoCount">0</strong> protocols</span>
+                <span class="muted" id="protoSource">—</span>
+              </div>
+              <div class="proto-list" id="protoList">
+                <div class="empty-note">No protocols loaded yet. Enable the option and click <em>Fetch protocols</em>, or load a cached file.</div>
+              </div>
+            </div>
+            <p class="small muted" style="margin-top:8px;">
+              Source: <span class="mono">lib/infrared/encoder_decoder</span> in the firmware repo (via GitHub API). The <span class="mono">common</span> folder and root files are ignored, as per the Flipper firmware layout.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel panel-wide">
+        <div class="panel-header">
+          <div class="panel-header-row">
+            <div>
+              <h2><span class="step">3</span> Capture</h2>
+              <p class="panel-sub">Listen for IR signals from the Flipper CLI and collect them.</p>
+            </div>
+            <div class="capture-controls">
+              <div class="segmented" role="radiogroup" aria-label="Receive mode">
+                <label class="segmented-opt">
+                  <input type="radio" name="rxMode" value="parsed" checked />
+                  <span>ir rx <small>(parsed, default)</small></span>
+                </label>
+                <label class="segmented-opt">
+                  <input type="radio" name="rxMode" value="raw" />
+                  <span>ir rx raw</span>
+                </label>
+              </div>
+              <button class="btn btn-primary" id="btnStartRx" disabled>Start listening</button>
+              <button class="btn btn-danger" id="btnStopRx" disabled>Stop</button>
+            </div>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="capture-layout">
+            <div class="capture-left">
+              <div class="subhead">
+                <h3>Captured signals <span class="count-bubble" id="signalCount">0</span></h3>
+                <div class="row">
+                  <button class="btn btn-ghost btn-sm" id="btnClearSignals">Clear</button>
+                </div>
+              </div>
+              <div class="signal-list" id="signalList">
+                <div class="empty-note" id="signalsEmpty">
+                  No signals captured yet. Connect, pick a mode, and press <em>Start listening</em>, then point a remote at your Flipper.
+                </div>
+              </div>
+            </div>
+            <div class="capture-right">
+              <div class="subhead">
+                <h3>Serial console</h3>
+                <div class="row">
+                  <label class="small muted"><input type="checkbox" id="autoScroll" checked /> Auto-scroll</label>
+                  <button class="btn btn-ghost btn-sm" id="btnClearLog">Clear</button>
+                </div>
+              </div>
+              <div class="console" id="console" aria-label="Serial console output" tabindex="0"></div>
+              <div class="console-input-row">
+                <span class="console-prompt">&gt;</span>
+                <input id="manualCmd" class="input console-input mono" placeholder="Send a raw CLI command (Enter)" disabled />
+                <button class="btn btn-sm" id="btnSendCmd" disabled>Send</button>
+              </div>
+              <p class="small muted" style="margin-top:6px;">
+                Tip: <span class="mono">ir rx</span> parses known protocols (saves space). <span class="mono">ir rx raw</span> records raw timings (more space, but more compatible with finicky devices like some projectors).
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel panel-wide">
+        <div class="panel-header">
+          <div class="panel-header-row">
+            <div>
+              <h2><span class="step">4</span> Export <span class="muted">.ir</span> file</h2>
+              <p class="panel-sub">Name your signals and save a Flipper-compatible <span class="mono">.ir</span> file.</p>
+            </div>
+            <div class="row">
+              <button class="btn btn-primary" id="btnDownloadIr" disabled>Download .ir</button>
+              <button class="btn btn-ghost" id="btnCopyIr" disabled>Copy</button>
+            </div>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="export-layout">
+            <div class="export-meta">
+              <label class="field">
+                <span class="field-label">File name</span>
+                <div class="row">
+                  <input id="irFileName" class="input mono" value="my_remote" placeholder="my_remote" />
+                  <span class="muted mono">.ir</span>
+                </div>
+              </label>
+              <label class="field" style="margin-top:10px;">
+                <span class="field-label">File comment (optional, added after header)</span>
+                <input id="irComment" class="input" placeholder="e.g. Living room TV" />
+              </label>
+              <div class="note-box" style="margin-top:14px;">
+                <strong>Format notes</strong>
+                <ul class="hint-list" style="margin-top:6px;">
+                  <li>Parsed signals are shown by Flipper in <strong>big-endian</strong> over COM (e.g. <span class="mono">A:0x0F04 C:0xBB44</span>) but are stored in the <span class="mono">.ir</span> file as <strong>little-endian</strong>, zero-padded to 32 bits (<span class="mono">04 0F 00 00</span>).</li>
+                  <li>A trailing <span class="mono">R</span> on a parsed COM signal means a repeat (button held). Identical repeats following the same signal are ignored; otherwise the <span class="mono">R</span> is stripped.</li>
+                  <li>Raw captures use <span class="mono">frequency: 38000</span> and <span class="mono">duty_cycle: 0.330000</span>.</li>
+                </ul>
+              </div>
+            </div>
+            <div class="export-preview">
+              <div class="subhead">
+                <h3>Preview</h3>
+                <span class="small muted" id="previewMeta">0 signals</span>
+              </div>
+              <pre class="ir-preview" id="irPreview" aria-label="IR file preview"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>Flipper IR Studio &middot; runs locally in your browser &middot; no data leaves your machine except optional GitHub API requests for protocol definitions.</span>
+      <span class="muted">Web Serial requires Chrome/Edge on desktop.</span>
+    </footer>
+  </div>
+
+  <div class="toast-wrap" id="toastWrap" aria-live="polite" aria-atomic="true"></div>
+  <script src="app.js"></script>
+</body>
+</html>
