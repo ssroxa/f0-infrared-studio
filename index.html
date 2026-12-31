@@ -34,7 +34,12 @@
       </div>
     </header>
 
-    <main class="grid">
+    <div class="tabs" role="tablist" aria-label="Workspace">
+      <button class="tab-btn active" id="tabCapture" role="tab" aria-selected="true" aria-controls="viewCapture">Capture</button>
+      <button class="tab-btn" id="tabImport" role="tab" aria-selected="false" aria-controls="viewImport">Import / Edit .ir</button>
+    </div>
+
+    <div class="grid" id="viewCapture">
       <section class="panel">
         <div class="panel-header">
           <h2><span class="step">1</span> Connection</h2>
@@ -253,7 +258,8 @@
               </label>
               <label class="field" style="margin-top:10px;">
                 <span class="field-label">File comment (optional, added after header)</span>
-                <input id="irComment" class="input" placeholder="e.g. Living room TV" />
+                <textarea id="irComment" class="input textarea" rows="3" placeholder="e.g. Living room TV&#10;Captured from original remote"></textarea>
+                <span class="small muted">One comment per line. Each line is written as a <span class="mono">#</span> comment.</span>
               </label>
               <div class="note-box" style="margin-top:14px;">
                 <strong>Format notes</strong>
@@ -275,7 +281,122 @@
           </div>
         </div>
       </section>
-    </main>
+    </div>
+
+    <div class="grid hidden" id="viewImport">
+      <section class="panel panel-wide">
+        <div class="panel-header">
+          <div class="panel-header-row">
+            <div>
+              <h2><span class="step">A</span> Import <span class="muted">.ir</span> file</h2>
+              <p class="panel-sub">Load an existing Flipper IR file, edit buttons, reorder, or replace signals.</p>
+            </div>
+            <div class="row">
+              <button class="btn" id="btnImportConnect">Connect Flipper</button>
+              <button class="btn btn-ghost btn-sm" id="btnImportDisconnect" disabled>Disconnect</button>
+              <span class="status-value" id="importConnStatus"><span class="badge badge-idle">Disconnected</span></span>
+              <span class="conn-sep" aria-hidden="true"></span>
+              <label class="btn btn-primary file-btn">
+                Import .ir file
+                <input type="file" id="importIrInput" accept=".ir,text/plain" hidden />
+              </label>
+              <button class="btn" id="btnNewIr">New empty file</button>
+            </div>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="import-layout">
+            <div class="export-meta">
+              <label class="field">
+                <span class="field-label">File name</span>
+                <div class="row">
+                  <input id="importFileName" class="input mono" value="imported_remote" placeholder="imported_remote" />
+                  <span class="muted mono">.ir</span>
+                </div>
+              </label>
+              <label class="field" style="margin-top:10px;">
+                <span class="field-label">File comment (optional, added after header)</span>
+                <textarea id="importIrComment" class="input textarea" rows="3" placeholder="e.g. Living room TV&#10;Edited in Flipper IR Studio"></textarea>
+                <span class="small muted">One comment per line. Each line is written as a <span class="mono">#</span> comment.</span>
+              </label>
+              <div class="note-box" style="margin-top:14px;">
+                <strong>Editing tips</strong>
+                <ul class="hint-list" style="margin-top:6px;">
+                  <li>Drag cards to reorder buttons, or drop a <span class="mono">.ir</span> file onto the signal list to load it.</li>
+                  <li>Click a button name to rename it (<span class="mono">Enter</span> to confirm).</li>
+                  <li>Use the <span class="mono">↻</span> button to recapture a signal over USB (<span class="mono">ir rx</span> or <span class="mono">ir rx raw</span>).</li>
+                  <li>Turn on <strong>Show signal info</strong> to inspect protocol/address/command or raw timings (off by default).</li>
+                </ul>
+              </div>
+            </div>
+            <div class="export-preview">
+              <div class="subhead">
+                <h3>Preview</h3>
+                <span class="small muted" id="importPreviewMeta">0 signals</span>
+              </div>
+              <pre class="ir-preview" id="importIrPreview" aria-label="Imported IR file preview"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel panel-wide">
+        <div class="panel-header">
+          <div class="panel-header-row">
+            <div>
+              <h2><span class="step">B</span> Signals</h2>
+              <p class="panel-sub">Edit names, reorder, inspect details, or replace a button by capturing a new signal.</p>
+            </div>
+            <div class="row">
+              <label class="small muted toggle-inline" title="Show protocol/address/command or raw timing details">
+                <input type="checkbox" id="optShowImportInfo" /> Show signal info
+              </label>
+              <button class="btn btn-ghost btn-sm" id="btnClearImportSignals">Clear</button>
+              <button class="btn btn-primary" id="btnDownloadImportIr" disabled>Download .ir</button>
+              <button class="btn btn-ghost" id="btnCopyImportIr" disabled>Copy</button>
+            </div>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="signal-list" id="importSignalList">
+            <div class="empty-note" id="importSignalsEmpty">
+              No .ir file loaded yet. Click <em>Import .ir file</em> to load one, or start a new empty file.
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="modal hidden" id="replaceModal" aria-hidden="true">
+      <div class="modal-backdrop" id="replaceModalBackdrop"></div>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="replaceModalTitle">
+        <div class="modal-head">
+          <h3 id="replaceModalTitle">Replace signal</h3>
+          <button class="icon-btn" id="btnCloseReplaceModal" aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-text" id="replaceModalText">Choose how to capture the replacement signal.</p>
+          <div class="field" id="replaceModeField">
+            <span class="field-label">Capture mode</span>
+            <div class="segmented" role="radiogroup" aria-label="Replace capture mode">
+              <label class="segmented-opt">
+                <input type="radio" name="replaceRxMode" value="parsed" checked />
+                <span>ir rx <small>(parsed)</small></span>
+              </label>
+              <label class="segmented-opt">
+                <input type="radio" name="replaceRxMode" value="raw" />
+                <span>ir rx raw</span>
+              </label>
+            </div>
+          </div>
+          <div class="replace-status" id="replaceStatus" aria-live="polite"></div>
+        </div>
+        <div class="modal-actions" id="replaceModalActions">
+          <button class="btn btn-primary" id="btnReplaceStart">Start capture</button>
+          <button class="btn" id="btnReplaceCancel">Cancel</button>
+        </div>
+      </div>
+    </div>
 
     <footer class="footer">
       <span>Flipper IR Studio &middot; runs locally in your browser &middot; no data leaves your machine except optional GitHub API requests for protocol definitions.</span>

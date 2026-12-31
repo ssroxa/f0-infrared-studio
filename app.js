@@ -52,6 +52,22 @@
     consoleLines: 0,
     txBusy: false,
     protocolFetchInFlight: false,
+    // Import/edit workspace
+    activeTab: 'capture',
+    importSignals: [],
+    importNextId: 1,
+    importShowInfo: false,
+    importFileLabel: '',
+    // Replace-signal flow (Import/Edit tab)
+    replace: {
+      active: false,
+      targetId: null,
+      mode: 'parsed', // 'parsed' | 'raw'
+      phase: 'idle', // 'idle' | 'capturing' | 'review'
+      candidate: null,
+      prevRxMode: null,
+      shouldRestoreRx: false,
+    },
   };
 
   // --------------------------- DOM ---------------------------
@@ -107,6 +123,36 @@
     irPreview: $('irPreview'),
     previewMeta: $('previewMeta'),
     toastWrap: $('toastWrap'),
+    // Tabs / import-edit
+    tabCapture: $('tabCapture'),
+    tabImport: $('tabImport'),
+    viewCapture: $('viewCapture'),
+    viewImport: $('viewImport'),
+    importIrInput: $('importIrInput'),
+    btnNewIr: $('btnNewIr'),
+    importFileName: $('importFileName'),
+    importIrComment: $('importIrComment'),
+    importIrPreview: $('importIrPreview'),
+    importPreviewMeta: $('importPreviewMeta'),
+    importSignalList: $('importSignalList'),
+    btnClearImportSignals: $('btnClearImportSignals'),
+    btnDownloadImportIr: $('btnDownloadImportIr'),
+    btnCopyImportIr: $('btnCopyImportIr'),
+    optShowImportInfo: $('optShowImportInfo'),
+    btnImportConnect: $('btnImportConnect'),
+    btnImportDisconnect: $('btnImportDisconnect'),
+    importConnStatus: $('importConnStatus'),
+    // Replace modal
+    replaceModal: $('replaceModal'),
+    replaceModalBackdrop: $('replaceModalBackdrop'),
+    replaceModalTitle: $('replaceModalTitle'),
+    btnCloseReplaceModal: $('btnCloseReplaceModal'),
+    replaceModalText: $('replaceModalText'),
+    replaceModeField: $('replaceModeField'),
+    replaceStatus: $('replaceStatus'),
+    replaceModalActions: $('replaceModalActions'),
+    btnReplaceStart: $('btnReplaceStart'),
+    btnReplaceCancel: $('btnReplaceCancel'),
   };
 
   // --------------------------- Utilities ---------------------------
@@ -116,6 +162,22 @@
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  }
+
+  function escapeAttr(s) {
+    return escapeHtml(s).replace(/`/g, '&#96;');
+  }
+
+  function commentLines(text) {
+    return String(text || '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map(l => l.trim())
+      .filter(Boolean);
+  }
+
+  function inferNameFromFile(fileName) {
+    return String(fileName || '').replace(/\.[^.]+$/, '').trim() || 'imported_remote';
   }
 
   function toast(msg, kind = '') {
@@ -157,6 +219,9 @@
   function setConnStatus(kind, text) {
     const cls = kind === 'ok' ? 'badge-ok' : kind === 'warn' ? 'badge-warn' : kind === 'bad' ? 'badge-bad' : kind === 'accent' ? 'badge-accent' : 'badge-idle';
     el.connStatus.innerHTML = `<span class="badge ${cls}">${escapeHtml(text)}</span>`;
+    if (el.importConnStatus) el.importConnStatus.innerHTML = el.connStatus.innerHTML;
+    if (el.btnImportConnect) el.btnImportConnect.disabled = !!(state.connected || state.connecting || !('serial' in navigator));
+    if (el.btnImportDisconnect) el.btnImportDisconnect.disabled = !state.connected;
   }
 
   function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
@@ -278,6 +343,7 @@
       el.supportDot.className = 'dot dot-bad';
       el.supportText.textContent = 'Web Serial not available (use Chrome/Edge)';
       el.btnConnect.disabled = true;
+      if (el.btnImportConnect) el.btnImportConnect.disabled = true;
       logErr('Web Serial API is not available in this browser. Use Chrome or Edge on desktop.');
     }
     return ok;
@@ -314,6 +380,8 @@
       setConnStatus('ok', 'Connected');
       el.btnConnect.disabled = true;
       el.btnDisconnect.disabled = false;
+      if (el.btnImportConnect) el.btnImportConnect.disabled = true;
+      if (el.btnImportDisconnect) el.btnImportDisconnect.disabled = false;
       el.btnStartRx.disabled = false;
       el.manualCmd.disabled = false;
       el.btnSendCmd.disabled = false;
@@ -330,6 +398,8 @@
       state.port = null;
       el.btnConnect.disabled = false;
       el.btnDisconnect.disabled = true;
+      if (el.btnImportConnect) el.btnImportConnect.disabled = false;
+      if (el.btnImportDisconnect) el.btnImportDisconnect.disabled = true;
       el.btnStartRx.disabled = true;
       if (err && (err.name === 'NotFoundError' || /no port selected/i.test(String(err.message)))) {
         setConnStatus('idle', 'Disconnected');
@@ -388,6 +458,7 @@
     state.firmwareReady = false;
     state.protocolFetchTriggered = false;
     state.rxMode = null;
+    abortReplaceModalForDisconnect();
     el.btnConnect.disabled = false;
     el.btnDisconnect.disabled = true;
     el.btnStartRx.disabled = true;
@@ -919,6 +990,10 @@
   }
 
   function addSignal(signal) {
+    if (state.replace.capturingSession) {
+      handleReplaceCandidate(signal);
+      return;
+    }
     if (isDuplicateSignal(signal)) {
       logSys(`Ignored duplicate ${signal.type} signal.`);
       return;
@@ -940,54 +1015,79 @@
       return;
     }
 
-    el.signalList.innerHTML = state.signals.map((s, idx) => signalCardHtml(s, idx)).join('');
+    el.signalList.innerHTML = state.signals.map((s, idx) => signalCardHtml(s, idx, { context: 'capture', showInfo: true })).join('');
   }
 
-  function signalCardHtml(s, idx) {
-    const safeName = escapeHtml(s.name);
+  function renderImportSignals() {
+    if (!el.importSignalList) return;
+    const count = state.importSignals.length;
+    if (el.importPreviewMeta) el.importPreviewMeta.textContent = `${count} signal${count === 1 ? '' : 's'}`;
+    if (el.btnDownloadImportIr) el.btnDownloadImportIr.disabled = count === 0;
+    if (el.btnCopyImportIr) el.btnCopyImportIr.disabled = count === 0;
+    if (count === 0) {
+      el.importSignalList.innerHTML = '<div class="empty-note" id="importSignalsEmpty">No .ir file loaded yet. Click <em>Import .ir file</em> to load one, or start a new empty file.</div>';
+      return;
+    }
+    el.importSignalList.innerHTML = state.importSignals.map((s, idx) => signalCardHtml(s, idx, { context: 'import', showInfo: state.importShowInfo })).join('');
+  }
+
+  function signalCardHtml(s, idx, opts) {
+    const o = Object.assign({ context: 'capture', showInfo: true }, opts || {});
+    const safeName = escapeAttr(s.name);
+    const ctxAttr = ` data-context="${escapeAttr(o.context)}"`;
+    const infoStyle = o.showInfo ? '' : ' style="display:none"';
+
     if (s.type === 'parsed') {
       const proto = escapeHtml(s.protocol || 'Unknown');
       const addr = escapeHtml(formatBytesSpaced(s.address));
       const cmd = escapeHtml(formatBytesSpaced(s.command));
       const details = `${proto} &nbsp; addr: ${addr} &nbsp; cmd: ${cmd}`;
+      const extraActions = o.context === 'import'
+        ? `<button class="icon-btn replace" data-action="replace" data-id="${s.id}"${ctxAttr} title="Replace this signal by capturing a new one" aria-label="Replace signal">\u21bb</button>`
+        : '';
       return `
-        <div class="signal-card" data-id="${s.id}" draggable="true">
+        <div class="signal-card" data-id="${s.id}" data-context="${escapeAttr(o.context)}" draggable="true">
           <div class="signal-top">
             <div class="signal-name-wrap">
-              <input class="signal-name" data-action="rename" data-id="${s.id}" value="${safeName}" spellcheck="false" />
-              <div class="signal-meta">
+              <input class="signal-name" data-action="rename" data-id="${s.id}"${ctxAttr} value="${safeName}" spellcheck="false" />
+              <div class="signal-meta"${infoStyle}>
                 <span class="tag tag-parsed">Parsed</span>
                 <span class="signal-detail">${details}</span>
               </div>
             </div>
             <div class="signal-actions">
-              <button class="icon-btn send" data-action="send" data-id="${s.id}" title="Send signal via Flipper (ir tx)" aria-label="Send signal">↗</button>
-              <button class="drag-handle" data-action="drag" data-id="${s.id}" title="Drag to reorder" aria-label="Drag to reorder">⋮⋮</button>
-              <button class="icon-btn danger" data-action="delete" data-id="${s.id}" title="Delete" aria-label="Delete">✕</button>
+              ${extraActions}
+              <button class="icon-btn send" data-action="send" data-id="${s.id}"${ctxAttr} title="Send signal via Flipper (ir tx)" aria-label="Send signal">\u2197</button>
+              <button class="drag-handle" data-action="drag" data-id="${s.id}"${ctxAttr} title="Drag to reorder" aria-label="Drag to reorder">\u22ee</button>
+              <button class="icon-btn danger" data-action="delete" data-id="${s.id}"${ctxAttr} title="Delete" aria-label="Delete">\u2715</button>
             </div>
           </div>
         </div>`;
     }
 
     // raw
-    const preview = s.data.slice(0, 48).join(' ') + (s.data.length > 48 ? ' …' : '');
+    const preview = (s.data || []).slice(0, 48).join(' ') + ((s.data || []).length > 48 ? ' \u2026' : '');
+    const extraActions = o.context === 'import'
+      ? `<button class="icon-btn replace" data-action="replace" data-id="${s.id}"${ctxAttr} title="Replace this signal by capturing a new one" aria-label="Replace signal">\u21bb</button>`
+      : '';
     return `
-      <div class="signal-card" data-id="${s.id}" draggable="true">
+      <div class="signal-card" data-id="${s.id}" data-context="${escapeAttr(o.context)}" draggable="true">
         <div class="signal-top">
           <div class="signal-name-wrap">
-            <input class="signal-name" data-action="rename" data-id="${s.id}" value="${safeName}" spellcheck="false" />
-            <div class="signal-meta">
+            <input class="signal-name" data-action="rename" data-id="${s.id}"${ctxAttr} value="${safeName}" spellcheck="false" />
+            <div class="signal-meta"${infoStyle}>
               <span class="tag tag-raw">Raw</span>
-              <span class="signal-detail">${s.frequency} Hz &nbsp; duty ${Number(s.duty_cycle).toFixed(6)} &nbsp; ${s.data.length} samples</span>
+              <span class="signal-detail">${Number(s.frequency) || RAW_FREQ} Hz &nbsp; duty ${Number(s.duty_cycle || RAW_DUTY).toFixed(6)} &nbsp; ${(s.data || []).length} samples</span>
             </div>
           </div>
           <div class="signal-actions">
-            <button class="icon-btn send" data-action="send" data-id="${s.id}" title="Send signal via Flipper (ir tx)" aria-label="Send signal">↗</button>
-            <button class="drag-handle" data-action="drag" data-id="${s.id}" title="Drag to reorder" aria-label="Drag to reorder">⋮⋮</button>
-            <button class="icon-btn danger" data-action="delete" data-id="${s.id}" title="Delete" aria-label="Delete">✕</button>
+            ${extraActions}
+            <button class="icon-btn send" data-action="send" data-id="${s.id}"${ctxAttr} title="Send signal via Flipper (ir tx)" aria-label="Send signal">\u2197</button>
+            <button class="drag-handle" data-action="drag" data-id="${s.id}"${ctxAttr} title="Drag to reorder" aria-label="Drag to reorder">\u22ee</button>
+            <button class="icon-btn danger" data-action="delete" data-id="${s.id}"${ctxAttr} title="Delete" aria-label="Delete">\u2715</button>
           </div>
         </div>
-        <pre class="signal-raw-preview">${escapeHtml(preview)}</pre>
+        <pre class="signal-raw-preview"${infoStyle}>${escapeHtml(preview)}</pre>
       </div>`;
   }
 
@@ -996,43 +1096,64 @@
     return bytes.map(hexByte).join(' ');
   }
 
-  function findSignalIndex(id) {
-    return state.signals.findIndex(s => s.id === id);
+  function listForContext(context) {
+    return context === 'import' ? state.importSignals : state.signals;
   }
 
-  function deleteSignal(id) {
-    const idx = findSignalIndex(id);
+  function findSignalIndex(id, context) {
+    return listForContext(context).findIndex(s => s.id === id);
+  }
+
+  function deleteSignal(id, context) {
+    const list = listForContext(context);
+    const idx = findSignalIndex(id, context);
     if (idx < 0) return;
-    state.signals.splice(idx, 1);
-    renderSignals();
-    updatePreview();
+    list.splice(idx, 1);
+    renderContext(context);
   }
 
-  function moveSignalById(sourceId, targetId, placeAfter) {
+  function moveSignalById(sourceId, targetId, placeAfter, context) {
     if (sourceId === targetId) return;
-    const from = findSignalIndex(sourceId);
-    const to = findSignalIndex(targetId);
+    const list = listForContext(context);
+    const from = findSignalIndex(sourceId, context);
+    const to = findSignalIndex(targetId, context);
     if (from < 0 || to < 0) return;
-    const [item] = state.signals.splice(from, 1);
-    let insertAt = state.signals.findIndex(s => s.id === targetId);
-    if (insertAt < 0) insertAt = state.signals.length;
+    const [item] = list.splice(from, 1);
+    let insertAt = list.findIndex(s => s.id === targetId);
+    if (insertAt < 0) insertAt = list.length;
     if (placeAfter) insertAt += 1;
-    state.signals.splice(insertAt, 0, item);
-    renderSignals();
-    updatePreview();
+    list.splice(insertAt, 0, item);
+    renderContext(context);
   }
 
-  function renameSignal(id, name) {
-    const s = state.signals.find(x => x.id === id);
+  function renameSignal(id, name, context) {
+    const s = listForContext(context).find(x => x.id === id);
     if (!s) return;
     s.name = name;
-    updatePreview();
+    if (context === 'import') updateImportPreview();
+    else updatePreview();
   }
 
   function clearSignals() {
     state.signals = [];
     renderSignals();
     updatePreview();
+  }
+
+  function clearImportSignals() {
+    state.importSignals = [];
+    renderImportSignals();
+    updateImportPreview();
+  }
+
+  function renderContext(context) {
+    if (context === 'import') {
+      renderImportSignals();
+      updateImportPreview();
+    } else {
+      renderSignals();
+      updatePreview();
+    }
   }
 
   // --------------------------- Transmit (ir tx) ---------------------------
@@ -1060,8 +1181,8 @@
     return `ir tx RAW F:${freq} DC:${dutyPercent} ${samples.join(' ')}`;
   }
 
-  async function transmitSignal(id) {
-    const signal = state.signals.find(s => s.id === id);
+  async function transmitSignal(id, context) {
+    const signal = listForContext(context).find(s => s.id === id);
     if (!signal) return;
     if (!state.connected) {
       toast('Connect to Flipper first.', 'err');
@@ -1118,20 +1239,28 @@
     if (state.rxMode) return;
     const mode = getSelectedRxMode();
     const cmd = mode === 'raw' ? 'ir rx raw' : 'ir rx';
-
     try {
-      await writeLine(cmd);
-      state.rxMode = mode;
-      state.pendingRaw = null;
-      el.btnStartRx.disabled = true;
-      el.btnStopRx.disabled = false;
-      setConnStatus('ok', `Listening (${cmd})`);
-      logOk(`Listening: ${cmd}`);
+      await startRxMode(mode);
       toast(`Listening: ${cmd}`, 'ok');
     } catch (err) {
       logErr('Failed to start RX: ' + (err && err.message || err));
       toast('Failed to start listening: ' + (err && err.message || err), 'err');
     }
+  }
+
+  async function startRxMode(mode) {
+    if (!state.connected) throw new Error('Connect to Flipper first.');
+    if (state.rxMode) return state.rxMode;
+    const m = mode === 'raw' ? 'raw' : 'parsed';
+    const cmd = m === 'raw' ? 'ir rx raw' : 'ir rx';
+    await writeLine(cmd);
+    state.rxMode = m;
+    state.pendingRaw = null;
+    el.btnStartRx.disabled = true;
+    el.btnStopRx.disabled = false;
+    setConnStatus('ok', `Listening (${cmd})`);
+    logOk(`Listening: ${cmd}`);
+    return m;
   }
 
   async function stopRx(silent) {
@@ -1164,36 +1293,191 @@
     }
   }
 
-  // --------------------------- .ir builder ---------------------------
-  function buildIrContent() {
-    const comment = el.irComment.value.trim();
+  // --------------------------- .ir builder / parser ---------------------------
+  function buildHeaderCommentLines(text) {
+    const raw = String(text || '').replace(/\r\n?/g, '\n');
+    if (!raw.trim()) return [];
+    return raw.split('\n').map(l => {
+      const t = l.trim().replace(/^#\s?/, '');
+      return t ? ('# ' + t) : '#';
+    });
+  }
+
+  function buildIrFromSignals(signals, commentText) {
     const lines = [];
     lines.push('Filetype: IR signals file');
     lines.push('Version: 1');
     lines.push('#');
-    if (comment) {
-      // Keep comments safe (single line)
-      const clean = comment.replace(/[\r\n]+/g, ' ').trim();
-      lines.push('# ' + clean);
+    for (const cLine of buildHeaderCommentLines(commentText)) {
+      lines.push(cLine);
     }
 
-    for (const s of state.signals) {
+    for (const s of signals) {
       lines.push('#');
       lines.push(`name: ${sanitizeSignalName(s.name)}`);
       if (s.type === 'parsed') {
         lines.push('type: parsed');
         lines.push(`protocol: ${s.protocol || 'Unknown'}`);
-        lines.push(`address: ${formatBytesSpaced(s.address)}`);
-        lines.push(`command: ${formatBytesSpaced(s.command)}`);
+        lines.push(`address: ${formatBytesSpaced(padLeBytes(s.address))}`);
+        lines.push(`command: ${formatBytesSpaced(padLeBytes(s.command))}`);
       } else {
         lines.push('type: raw');
         lines.push(`frequency: ${Number(s.frequency) || RAW_FREQ}`);
         lines.push(`duty_cycle: ${formatDuty(s.duty_cycle)}`);
-        lines.push(`data: ${s.data.join(' ')}`);
+        lines.push(`data: ${(s.data || []).map(v => Math.max(0, Math.round(Number(v) || 0))).join(' ')}`);
       }
     }
 
     return lines.join('\n') + '\n';
+  }
+
+  function padLeBytes(bytes) {
+    const out = [];
+    const src = Array.isArray(bytes) ? bytes : [];
+    for (let i = 0; i < 4; i++) out.push((Number(src[i]) || 0) & 0xFF);
+    return out;
+  }
+
+  function parseHexBytes(str) {
+    const tokens = String(str || '').trim().split(/[\s,]+/).filter(Boolean);
+    const vals = [];
+    for (const t of tokens) {
+      const n = parseIntAuto(t);
+      if (!Number.isFinite(n) || n < 0) continue;
+      vals.push(n & 0xFF);
+    }
+    return padLeBytes(vals);
+  }
+
+  function leBytesToDisplayHex(bytes) {
+    const b = padLeBytes(bytes);
+    const v = ((b[3] << 24) >>> 0) + (b[2] << 16) + (b[1] << 8) + b[0];
+    return '0x' + (v >>> 0).toString(16).toUpperCase();
+  }
+
+  function parseIrFileContent(text) {
+    const clean = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+    const rawLines = clean.split('\n');
+    const headerComments = [];
+    const blocks = [];
+    let current = null;
+    let filetype = '';
+    let sawBlockContent = false;
+
+    const hasPayload = (b) => b && (b.type || b.protocol || b.address || b.command || b.data || b.frequency || b.duty_cycle);
+
+    for (const raw of rawLines) {
+      const line = raw.trim();
+      if (!line) continue;
+
+      if (line.startsWith('#')) {
+        const body = line.slice(1).trim();
+        if (!current && body) headerComments.push(body);
+        continue;
+      }
+
+      const kv = line.match(/^([A-Za-z_]+)\s*:\s*(.*)$/);
+      if (!kv) continue;
+      const key = kv[1].toLowerCase();
+      const val = kv[2].trim();
+
+      if (key === 'filetype') {
+        filetype = val;
+        continue;
+      }
+      if (key === 'version') {
+        continue;
+      }
+
+      if (key === 'name') {
+        if (hasPayload(current)) {
+          blocks.push(current);
+          current = null;
+        }
+        if (!current) current = {};
+        current.name = val;
+        sawBlockContent = true;
+        continue;
+      }
+
+      if (key === 'type') {
+        if (current && current.type && hasPayload(current)) {
+          blocks.push(current);
+          current = {};
+        }
+        if (!current) current = {};
+        current.type = val.toLowerCase();
+        sawBlockContent = true;
+        continue;
+      }
+
+      if (!current) {
+        if (!sawBlockContent) continue;
+        current = {};
+      }
+      current[key] = val;
+      sawBlockContent = true;
+    }
+    if (hasPayload(current)) blocks.push(current);
+
+    if (filetype && !/^ir signals file$/i.test(filetype)) {
+      throw new Error(`Unsupported Filetype: "${filetype}" (expected "IR signals file").`);
+    }
+
+    const signals = [];
+    let skipped = 0;
+    blocks.forEach((b, idx) => {
+      let type = (b.type || '').toLowerCase();
+      if (type !== 'parsed' && type !== 'raw') {
+        if (b.data !== undefined || b.frequency !== undefined) type = 'raw';
+        else if (b.protocol !== undefined || b.address !== undefined || b.command !== undefined) type = 'parsed';
+      }
+
+      if (type === 'parsed') {
+        const address = parseHexBytes(b.address);
+        const command = parseHexBytes(b.command);
+        const protocol = b.protocol ? String(b.protocol).trim() : 'Unknown';
+        signals.push({
+          id: state.importNextId++,
+          type: 'parsed',
+          name: (b.name && b.name.trim()) || defaultSignalName(protocol, signals.length + 1),
+          protocol: protocol || 'Unknown',
+          address,
+          command,
+          addressDisplay: leBytesToDisplayHex(address),
+          commandDisplay: leBytesToDisplayHex(command),
+          repeat: false,
+        });
+      } else if (type === 'raw') {
+        const freq = parseInt(b.frequency || '', 10);
+        const duty = parseFloat(b.duty_cycle || '');
+        const data = String(b.data || '')
+          .split(/[\s,]+/)
+          .filter(Boolean)
+          .map(v => Math.abs(Math.round(Number(v))))
+          .filter(n => Number.isFinite(n));
+        if (data.length === 0) {
+          skipped++;
+          return;
+        }
+        signals.push({
+          id: state.importNextId++,
+          type: 'raw',
+          name: (b.name && b.name.trim()) || `RAW_${String(signals.length + 1).padStart(2, '0')}`,
+          frequency: Number.isFinite(freq) && freq > 0 ? freq : RAW_FREQ,
+          duty_cycle: Number.isFinite(duty) && duty > 0 ? duty : RAW_DUTY,
+          data,
+        });
+      } else {
+        skipped++;
+      }
+    });
+
+    if (!filetype && signals.length === 0) {
+      throw new Error('Not a Flipper .ir signals file (missing "Filetype: IR signals file" header).');
+    }
+
+    return { filetype, comments: headerComments.join('\n'), signals, skipped };
   }
 
   function sanitizeSignalName(name) {
@@ -1201,7 +1485,6 @@
     if (!n) n = 'Signal';
     // Flipper IR format allows printable ASCII; keep it simple and safe.
     n = n.replace(/[^\x20-\x7E]/g, '');
-    // Avoid newlines and '#' at start issues; also avoid colons confusion? colons are fine in values but keep name cleanish.
     n = n.replace(/[\r\n]/g, ' ').trim();
     return n || 'Signal';
   }
@@ -1213,32 +1496,53 @@
     return n.toFixed(6);
   }
 
+  function buildIrContent() {
+    return buildIrFromSignals(state.signals, el.irComment.value);
+  }
+
+  function buildImportIrContent() {
+    return buildIrFromSignals(state.importSignals, el.importIrComment ? el.importIrComment.value : '');
+  }
+
   function updatePreview() {
     el.irPreview.textContent = buildIrContent();
     el.previewMeta.textContent = `${state.signals.length} signal${state.signals.length === 1 ? '' : 's'}`;
   }
 
-  async function copyIr() {
-    const content = buildIrContent();
+  function updateImportPreview() {
+    if (el.importIrPreview) el.importIrPreview.textContent = buildImportIrContent();
+    if (el.importPreviewMeta) {
+      const n = state.importSignals.length;
+      el.importPreviewMeta.textContent = `${n} signal${n === 1 ? '' : 's'}`;
+    }
+  }
+
+  async function copyTextContent(content) {
     try {
       await navigator.clipboard.writeText(content);
-      toast('Copied .ir to clipboard', 'ok');
+      return true;
     } catch (err) {
-      // Fallback
       const ta = document.createElement('textarea');
       ta.value = content;
       ta.style.position = 'fixed';
       ta.style.left = '-9999px';
       document.body.appendChild(ta);
       ta.select();
+      let ok = false;
       try {
-        document.execCommand('copy');
-        toast('Copied .ir to clipboard', 'ok');
+        ok = document.execCommand('copy');
       } catch (_) {
-        toast('Copy failed. You can select the preview manually.', 'err');
+        ok = false;
       }
       ta.remove();
+      return ok;
     }
+  }
+
+  async function copyIr() {
+    const ok = await copyTextContent(buildIrContent());
+    if (ok) toast('Copied .ir to clipboard', 'ok');
+    else toast('Copy failed. You can select the preview manually.', 'err');
   }
 
   function downloadIr() {
@@ -1250,6 +1554,265 @@
     const content = buildIrContent();
     downloadBlob(name, content, 'text/plain;charset=utf-8');
     toast(`Downloaded ${name}`, 'ok');
+  }
+
+  function downloadImportIr() {
+    if (state.importSignals.length === 0) {
+      toast('No signals to save yet.', 'err');
+      return;
+    }
+    const name = sanitizeFileName(el.importFileName.value || 'imported_remote') + '.ir';
+    const content = buildImportIrContent();
+    downloadBlob(name, content, 'text/plain;charset=utf-8');
+    toast(`Downloaded ${name}`, 'ok');
+  }
+
+  async function copyImportIr() {
+    const ok = await copyTextContent(buildImportIrContent());
+    if (ok) toast('Copied .ir to clipboard', 'ok');
+    else toast('Copy failed. You can select the preview manually.', 'err');
+  }
+
+  // --------------------------- Import .ir workflow ---------------------------
+  function switchWorkspaceTab(tab) {
+    const target = tab === 'import' ? 'import' : 'capture';
+    state.activeTab = target;
+    const isImport = target === 'import';
+    if (el.tabCapture) {
+      el.tabCapture.classList.toggle('active', !isImport);
+      el.tabCapture.setAttribute('aria-selected', String(!isImport));
+    }
+    if (el.tabImport) {
+      el.tabImport.classList.toggle('active', isImport);
+      el.tabImport.setAttribute('aria-selected', String(isImport));
+    }
+    if (el.viewCapture) el.viewCapture.classList.toggle('hidden', isImport);
+    if (el.viewImport) el.viewImport.classList.toggle('hidden', !isImport);
+  }
+
+  async function importIrFromFile(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseIrFileContent(text);
+      if (state.importSignals.length > 0) {
+        const ok = window.confirm(`Replace the ${state.importSignals.length} currently imported signal(s) with "${file.name}" (${parsed.signals.length} signals)?`);
+        if (!ok) return;
+      }
+      state.importSignals = parsed.signals;
+      if (el.importFileName) el.importFileName.value = inferNameFromFile(file.name);
+      if (el.importIrComment) el.importIrComment.value = parsed.comments;
+      state.importFileLabel = file.name;
+      renderImportSignals();
+      updateImportPreview();
+      logOk(`Imported ${parsed.signals.length} signal(s) from ${file.name}${parsed.skipped ? ` (${parsed.skipped} skipped)` : ''}.`);
+      let msg = `Imported ${parsed.signals.length} signal(s) from ${file.name}`;
+      if (parsed.skipped) msg += ` (${parsed.skipped} skipped)`;
+      toast(msg, 'ok');
+    } catch (err) {
+      logErr('Failed to import .ir file: ' + (err && err.message || err));
+      toast('Import failed: ' + (err && err.message || err), 'err');
+    }
+  }
+
+  // --------------------------- Replace signal workflow ---------------------------
+  function describeSignalShort(s) {
+    if (!s) return '';
+    if (s.type === 'parsed') {
+      return `Parsed · ${s.protocol || 'Unknown'} · addr ${formatBytesSpaced(padLeBytes(s.address))} · cmd ${formatBytesSpaced(padLeBytes(s.command))}`;
+    }
+    const samples = (s.data || []).length;
+    const preview = (s.data || []).slice(0, 12).join(' ') + (samples > 12 ? ' …' : '');
+    return `Raw · ${Number(s.frequency) || RAW_FREQ} Hz · duty ${formatDuty(s.duty_cycle)} · ${samples} samples (${preview})`;
+  }
+
+  function openReplaceModal(id) {
+    const target = state.importSignals.find(s => s.id === id);
+    if (!target) return;
+    if (state.replace.active && state.replace.phase !== 'idle') {
+      cleanupReplaceSession().then(() => openReplaceModal(id));
+      return;
+    }
+    state.replace.active = true;
+    state.replace.targetId = id;
+    state.replace.mode = target.type === 'raw' ? 'raw' : 'parsed';
+    state.replace.phase = 'idle';
+    state.replace.candidate = null;
+    state.replace.prevRxMode = state.rxMode;
+    state.replace.capturingSession = false;
+    state.replace.tookOverRx = false;
+
+    document.querySelectorAll('input[name="replaceRxMode"]').forEach(r => {
+      r.checked = (r.value === state.replace.mode);
+    });
+
+    el.replaceModal.classList.remove('hidden');
+    el.replaceModal.setAttribute('aria-hidden', 'false');
+    renderReplaceModal();
+  }
+
+  function renderReplaceModal() {
+    if (!el.replaceModal) return;
+    const r = state.replace;
+    const target = state.importSignals.find(s => s.id === r.targetId);
+    const modeRadios = document.querySelectorAll('input[name="replaceRxMode"]');
+    const isIdle = r.phase === 'idle';
+    const isCapturing = r.phase === 'capturing';
+    const isReview = r.phase === 'review';
+    const modeLabel = r.mode === 'raw' ? 'ir rx raw' : 'ir rx';
+
+    modeRadios.forEach(radio => { radio.disabled = !isIdle; });
+    if (el.replaceModeField) el.replaceModeField.style.display = isReview ? 'none' : '';
+
+    if (r.phase === 'idle') {
+      el.replaceModalTitle.textContent = target ? `Replace "${target.name}"` : 'Replace signal';
+      el.replaceModalText.textContent = target
+        ? `Currently: ${describeSignalShort(target)}. Choose ir rx (parsed) or ir rx raw and start capturing the replacement.`
+        : 'Choose how to capture the replacement signal.';
+      el.replaceStatus.innerHTML = `<div class="replace-info muted">Connect your Flipper via USB if you haven't already. Point the remote at the Flipper after capture starts.</div>`;
+      el.replaceModalActions.innerHTML = `
+        ${!state.connected ? '<button class="btn" type="button" data-replace-action="connect">Connect Flipper</button>' : ''}
+        <button class="btn btn-primary" type="button" data-replace-action="start">Start capture</button>
+        <button class="btn" type="button" data-replace-action="close">Cancel</button>`;
+    } else if (isCapturing) {
+      el.replaceModalTitle.textContent = `Listening (${modeLabel})`;
+      el.replaceModalText.textContent = 'Point your remote at the Flipper and press the button you want to capture.';
+      el.replaceStatus.innerHTML = `<div class="replace-listening"><span class="replace-dot"></span> Waiting for one ${r.mode === 'raw' ? 'raw' : 'parsed (or raw)'} signal via <span class="mono">${modeLabel}</span>…</div>`;
+      el.replaceModalActions.innerHTML = `
+        <button class="btn" type="button" data-replace-action="stop">Stop capture</button>
+        <button class="btn btn-ghost" type="button" data-replace-action="close">Cancel</button>`;
+    } else if (isReview && r.candidate) {
+      const keepName = target ? sanitizeSignalName(target.name) : sanitizeSignalName(r.candidate.name);
+      el.replaceModalTitle.textContent = 'Signal captured';
+      el.replaceModalText.textContent = target
+        ? `Replace "${target.name}" with the captured signal? The button name will stay "${keepName}".`
+        : 'Replace with the captured signal?';
+      el.replaceStatus.innerHTML = `
+        <div class="replace-candidate">
+          <div class="small muted" style="margin-bottom:4px;">Captured candidate:</div>
+          <div class="mono small">${escapeHtml(describeSignalShort(r.candidate))}</div>
+        </div>`;
+      el.replaceModalActions.innerHTML = `
+        <button class="btn btn-primary" type="button" data-replace-action="apply">Replace</button>
+        <button class="btn" type="button" data-replace-action="retry">Try again</button>
+        <button class="btn btn-ghost" type="button" data-replace-action="close">Cancel</button>`;
+    }
+  }
+
+  async function beginReplaceCapture() {
+    const r = state.replace;
+    if (!state.connected) {
+      toast('Connect to Flipper first.', 'err');
+      renderReplaceModal();
+      el.replaceStatus.innerHTML = '<div class="replace-info err-text">Not connected to Flipper. Connect on the Capture tab or via the top bar, then press Start capture.</div>';
+      return;
+    }
+    const checked = document.querySelector('input[name="replaceRxMode"]:checked');
+    if (checked) r.mode = checked.value === 'raw' ? 'raw' : 'parsed';
+
+    try {
+      r.phase = 'idle';
+      r.capturingSession = false;
+      r.tookOverRx = true;
+      if (state.rxMode) await stopRx(true);
+      state.pendingRaw = null;
+      r.capturingSession = true;
+      r.phase = 'capturing';
+      r.candidate = null;
+      await startRxMode(r.mode);
+      renderReplaceModal();
+    } catch (err) {
+      r.capturingSession = false;
+      r.phase = 'idle';
+      renderReplaceModal();
+      toast('Could not start capture: ' + (err && err.message || err), 'err');
+    }
+  }
+
+  function handleReplaceCandidate(signal) {
+    const r = state.replace;
+    if (r.phase !== 'capturing' || r.candidate) return;
+    r.candidate = signal;
+    r.phase = 'review';
+    // Stop hardware RX promptly; keep session guard active until restore/close.
+    if (state.rxMode) {
+      stopRx(true).then(() => {
+        state.pendingRaw = null;
+        if (state.replace.phase === 'review') renderReplaceModal();
+      });
+    } else {
+      renderReplaceModal();
+    }
+    logOk(`Replacement candidate captured (${signal.type}).`);
+  }
+
+  async function cleanupReplaceSession() {
+    const r = state.replace;
+    const prevMode = r.prevRxMode;
+    const tookOver = r.tookOverRx;
+    r.capturingSession = false;
+    r.tookOverRx = false;
+    r.phase = 'idle';
+    r.candidate = null;
+    if (tookOver) {
+      state.pendingRaw = null;
+      if (state.connected && state.rxMode) {
+        try { await stopRx(true); } catch (_) {}
+      }
+      state.pendingRaw = null;
+      if (prevMode && state.connected) {
+        try { await startRxMode(prevMode); } catch (_) {}
+      }
+    }
+  }
+
+  async function closeReplaceModal() {
+    await cleanupReplaceSession();
+    state.replace.active = false;
+    state.replace.targetId = null;
+    state.replace.prevRxMode = null;
+    if (el.replaceModal) {
+      el.replaceModal.classList.add('hidden');
+      el.replaceModal.setAttribute('aria-hidden', 'true');
+    }
+  }
+
+  function abortReplaceModalForDisconnect() {
+    if (!state.replace.active && state.replace.phase === 'idle') return;
+    state.replace.capturingSession = false;
+    state.replace.active = false;
+    state.replace.phase = 'idle';
+    state.replace.candidate = null;
+    state.replace.prevRxMode = null;
+    state.replace.targetId = null;
+    if (el.replaceModal) {
+      el.replaceModal.classList.add('hidden');
+      el.replaceModal.setAttribute('aria-hidden', 'true');
+    }
+  }
+
+  async function applyReplaceCandidate() {
+    const r = state.replace;
+    if (!r.candidate) return;
+    const idx = state.importSignals.findIndex(s => s.id === r.targetId);
+    if (idx < 0) {
+      toast('Original signal no longer exists.', 'err');
+      await closeReplaceModal();
+      return;
+    }
+    const old = state.importSignals[idx];
+    const candidate = r.candidate;
+    state.importSignals[idx] = Object.assign({}, candidate, {
+      id: old.id,
+      name: old.name,
+      addressDisplay: candidate.addressDisplay || leBytesToDisplayHex(candidate.address),
+      commandDisplay: candidate.commandDisplay || leBytesToDisplayHex(candidate.command),
+    });
+    renderImportSignals();
+    updateImportPreview();
+    await closeReplaceModal();
+    toast(`Replaced "${old.name}"`, 'ok');
+    logOk(`Replaced signal "${old.name}" in imported file.`);
   }
 
   // --------------------------- Protocol fetching ---------------------------
@@ -1580,10 +2143,122 @@
     }
   }
 
+  function setupSignalListInteractions(listEl, context) {
+    if (!listEl) return;
+
+    listEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-action]');
+      if (!btn) return;
+      if (btn.tagName === 'INPUT') return;
+      const action = btn.getAttribute('data-action');
+      const id = Number(btn.getAttribute('data-id'));
+      if (!Number.isFinite(id)) return;
+      const ctx = btn.getAttribute('data-context') || context;
+      if (action === 'delete') deleteSignal(id, ctx);
+      else if (action === 'send') transmitSignal(id, ctx);
+      else if (action === 'replace' && ctx === 'import') openReplaceModal(id);
+    });
+
+    let dragId = null;
+    function clearDragClasses() {
+      listEl.classList.remove('drag-active');
+      listEl.querySelectorAll('.signal-card').forEach(c => c.classList.remove('dragging', 'drag-over-top', 'drag-over-bottom'));
+    }
+
+    listEl.addEventListener('dragstart', (e) => {
+      const card = e.target.closest('.signal-card');
+      if (!card) return;
+      if (e.target.closest('input, button:not(.drag-handle), .icon-btn')) { e.preventDefault(); return; }
+      dragId = Number(card.getAttribute('data-id'));
+      card.classList.add('dragging');
+      listEl.classList.add('drag-active');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(dragId));
+      }
+    });
+
+    listEl.addEventListener('dragover', (e) => {
+      const isFileDrag = e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+      if (isFileDrag) {
+        if (context === 'import') {
+          e.preventDefault();
+          listEl.classList.add('file-drag-over');
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        }
+        return;
+      }
+      const card = e.target.closest('.signal-card');
+      if (!card || dragId == null) return;
+      e.preventDefault();
+      const rect = card.getBoundingClientRect();
+      const after = (e.clientY - rect.top) > rect.height / 2;
+      card.classList.toggle('drag-over-top', !after);
+      card.classList.toggle('drag-over-bottom', after);
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    });
+
+    listEl.addEventListener('dragleave', (e) => {
+      if (e.target === listEl) listEl.classList.remove('file-drag-over');
+      const card = e.target.closest('.signal-card');
+      if (card) card.classList.remove('drag-over-top', 'drag-over-bottom');
+    });
+
+    listEl.addEventListener('drop', (e) => {
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (files && files.length > 0) {
+        e.preventDefault();
+        clearDragClasses();
+        listEl.classList.remove('file-drag-over');
+        dragId = null;
+        if (context === 'import') importIrFromFile(files[0]);
+        return;
+      }
+      const card = e.target.closest('.signal-card');
+      if (!card || dragId == null) { clearDragClasses(); dragId = null; return; }
+      e.preventDefault();
+      const targetId = Number(card.getAttribute('data-id'));
+      const rect = card.getBoundingClientRect();
+      const after = (e.clientY - rect.top) > rect.height / 2;
+      clearDragClasses();
+      if (Number.isFinite(targetId) && targetId !== dragId) moveSignalById(dragId, targetId, after, context);
+      dragId = null;
+    });
+
+    listEl.addEventListener('dragend', () => { clearDragClasses(); dragId = null; listEl.classList.remove('file-drag-over'); });
+
+    listEl.addEventListener('input', (e) => {
+      const input = e.target.closest('input[data-action="rename"]');
+      if (!input) return;
+      const id = Number(input.getAttribute('data-id'));
+      if (!Number.isFinite(id)) return;
+      const ctx = input.getAttribute('data-context') || context;
+      renameSignal(id, input.value, ctx);
+    });
+
+    listEl.addEventListener('keydown', (e) => {
+      const input = e.target.closest('input[data-action="rename"]');
+      if (!input) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        input.blur();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        const id = Number(input.getAttribute('data-id'));
+        const ctx = input.getAttribute('data-context') || context;
+        const s = listForContext(ctx).find(x => x.id === id);
+        if (s) input.value = s.name;
+        input.blur();
+      }
+    });
+  }
+
   // --------------------------- Wiring ---------------------------
   function bindEvents() {
     el.btnConnect.addEventListener('click', connect);
     el.btnDisconnect.addEventListener('click', disconnect);
+    if (el.btnImportConnect) el.btnImportConnect.addEventListener('click', connect);
+    if (el.btnImportDisconnect) el.btnImportDisconnect.addEventListener('click', disconnect);
 
     el.btnStartRx.addEventListener('click', startRx);
     el.btnStopRx.addEventListener('click', () => stopRx(false));
@@ -1606,88 +2281,90 @@
       }
     });
 
-    el.signalList.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-action]');
-      if (!btn) return;
-      const action = btn.getAttribute('data-action');
-      const id = Number(btn.getAttribute('data-id'));
-      if (!Number.isFinite(id)) return;
-      if (action === 'delete') deleteSignal(id);
-      else if (action === 'send') transmitSignal(id);
-    });
-
-    // Drag and drop reorder
-    let dragId = null;
-    function clearDragClasses() {
-      el.signalList.classList.remove('drag-active');
-      el.signalList.querySelectorAll('.signal-card').forEach(c => c.classList.remove('dragging','drag-over-top','drag-over-bottom'));
-    }
-    el.signalList.addEventListener('dragstart', (e) => {
-      const card = e.target.closest('.signal-card');
-      if (!card) return;
-      // Don't drag when interacting with inputs/buttons
-      if (e.target.closest('input, button, .icon-btn')) { e.preventDefault(); return; }
-      dragId = Number(card.getAttribute('data-id'));
-      card.classList.add('dragging');
-      el.signalList.classList.add('drag-active');
-      if (e.dataTransfer) {
-        e.dataTransfer.effectAllowed = 'move';
-        e.dataTransfer.setData('text/plain', String(dragId));
-      }
-    });
-    el.signalList.addEventListener('dragover', (e) => {
-      const card = e.target.closest('.signal-card');
-      if (!card || dragId == null) return;
-      e.preventDefault();
-      const rect = card.getBoundingClientRect();
-      const after = (e.clientY - rect.top) > rect.height / 2;
-      card.classList.toggle('drag-over-top', !after);
-      card.classList.toggle('drag-over-bottom', after);
-      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-    });
-    el.signalList.addEventListener('dragleave', (e) => {
-      const card = e.target.closest('.signal-card');
-      if (card) card.classList.remove('drag-over-top','drag-over-bottom');
-    });
-    el.signalList.addEventListener('drop', (e) => {
-      const card = e.target.closest('.signal-card');
-      if (!card || dragId == null) { clearDragClasses(); dragId = null; return; }
-      e.preventDefault();
-      const targetId = Number(card.getAttribute('data-id'));
-      const rect = card.getBoundingClientRect();
-      const after = (e.clientY - rect.top) > rect.height / 2;
-      clearDragClasses();
-      if (Number.isFinite(targetId) && targetId !== dragId) moveSignalById(dragId, targetId, after);
-      dragId = null;
-    });
-    el.signalList.addEventListener('dragend', () => { clearDragClasses(); dragId = null; });
-
-    el.signalList.addEventListener('input', (e) => {
-      const input = e.target.closest('input[data-action="rename"]');
-      if (!input) return;
-      const id = Number(input.getAttribute('data-id'));
-      if (!Number.isFinite(id)) return;
-      renameSignal(id, input.value);
-    });
-    el.signalList.addEventListener('keydown', (e) => {
-      const input = e.target.closest('input[data-action="rename"]');
-      if (!input) return;
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        input.blur();
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        const id = Number(input.getAttribute('data-id'));
-        const s = state.signals.find(x => x.id === id);
-        if (s) input.value = s.name;
-        input.blur();
-      }
-    });
+    setupSignalListInteractions(el.signalList, 'capture');
+    setupSignalListInteractions(el.importSignalList, 'import');
 
     el.irFileName.addEventListener('input', () => { /* name used on download */ });
     el.irComment.addEventListener('input', updatePreview);
     el.btnDownloadIr.addEventListener('click', downloadIr);
     el.btnCopyIr.addEventListener('click', copyIr);
+
+    // Workspace tabs
+    if (el.tabCapture) el.tabCapture.addEventListener('click', () => switchWorkspaceTab('capture'));
+    if (el.tabImport) el.tabImport.addEventListener('click', () => switchWorkspaceTab('import'));
+
+    // Import / Edit .ir tab controls
+    if (el.importIrInput) {
+      el.importIrInput.addEventListener('change', async (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (file) await importIrFromFile(file);
+        e.target.value = '';
+      });
+    }
+    if (el.btnNewIr) {
+      el.btnNewIr.addEventListener('click', () => {
+        if (state.importSignals.length > 0 && !window.confirm('Start a new empty .ir file? Unsaved changes to the current imported signals will be lost.')) return;
+        clearImportSignals();
+        if (el.importFileName) el.importFileName.value = 'imported_remote';
+        if (el.importIrComment) el.importIrComment.value = '';
+        state.importFileLabel = '';
+        updateImportPreview();
+        toast('Started a new empty .ir file', 'ok');
+      });
+    }
+    if (el.btnClearImportSignals) {
+      el.btnClearImportSignals.addEventListener('click', () => {
+        if (state.importSignals.length === 0) return;
+        if (!window.confirm('Clear all signals from the imported list?')) return;
+        clearImportSignals();
+        toast('Cleared imported signals');
+      });
+    }
+    if (el.importIrComment) el.importIrComment.addEventListener('input', updateImportPreview);
+    if (el.btnDownloadImportIr) el.btnDownloadImportIr.addEventListener('click', downloadImportIr);
+    if (el.btnCopyImportIr) el.btnCopyImportIr.addEventListener('click', copyImportIr);
+    if (el.optShowImportInfo) {
+      el.optShowImportInfo.checked = false;
+      state.importShowInfo = false;
+      el.optShowImportInfo.addEventListener('change', () => {
+        state.importShowInfo = el.optShowImportInfo.checked;
+        if (!el.importSignalList) return;
+        el.importSignalList.querySelectorAll('.signal-meta, .signal-raw-preview').forEach(node => {
+          node.style.display = state.importShowInfo ? '' : 'none';
+        });
+      });
+    }
+
+    // Replace signal modal controls
+    if (el.replaceModalActions) {
+      el.replaceModalActions.addEventListener('click', async (e) => {
+        const btn = e.target.closest('[data-replace-action]');
+        if (!btn) return;
+        const act = btn.getAttribute('data-replace-action');
+        if (act === 'start') await beginReplaceCapture();
+        else if (act === 'connect') { await connect(); renderReplaceModal(); }
+        else if (act === 'retry') {
+          state.replace.candidate = null;
+          await beginReplaceCapture();
+        } else if (act === 'stop') {
+          state.replace.phase = 'idle';
+          state.replace.capturingSession = false;
+          state.pendingRaw = null;
+          if (state.connected && state.rxMode) await stopRx(true);
+          state.pendingRaw = null;
+          renderReplaceModal();
+        } else if (act === 'apply') await applyReplaceCandidate();
+        else if (act === 'close') await closeReplaceModal();
+      });
+    }
+    if (el.btnCloseReplaceModal) el.btnCloseReplaceModal.addEventListener('click', () => { closeReplaceModal(); });
+    if (el.replaceModalBackdrop) el.replaceModalBackdrop.addEventListener('click', () => { closeReplaceModal(); });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && el.replaceModal && !el.replaceModal.classList.contains('hidden')) {
+        e.preventDefault();
+        closeReplaceModal();
+      }
+    });
 
     // Theme toggle
     el.btnTheme.addEventListener('click', () => {
@@ -1793,6 +2470,8 @@
     el.customRepoField.style.display = el.repoSelect.value === 'custom' ? '' : 'none';
 
     updatePreview();
+    renderImportSignals();
+    updateImportPreview();
     logSys('Ready. Connect your Flipper Zero over USB to begin.');
     logSys('Tip: "ir rx" is the default (parsed). Use "ir rx raw" for devices that do not decode cleanly.');
   }
